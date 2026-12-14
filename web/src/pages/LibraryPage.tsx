@@ -1,23 +1,36 @@
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient, type EpisodeOut, SenseiApiError } from '../api/client';
 import { JimakuImportPanel } from '../components/JimakuImportPanel';
 import { TranscribePanel } from '../components/TranscribePanel';
+import { createConcurrencyLimiter, observeOnceInView } from '../lib/lazy-understanding';
 import { computeBarSegments, groupEpisodesByAnime } from '../lib/transcript';
 import { emitIsland } from '../scene/bus';
 
+const understandingLimiter = createConcurrencyLimiter();
+
 function EpisodeUnderstandingBar({ episodeId }: { episodeId: number }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    if (inView) return;
+    return observeOnceInView(containerRef.current, () => setInView(true));
+  }, [inView]);
+
   const { data, isLoading } = useQuery({
     queryKey: ['understanding', episodeId],
-    queryFn: () => apiClient.getEpisodeUnderstanding(episodeId),
+    queryFn: ({ signal }) =>
+      understandingLimiter.run(() => apiClient.getEpisodeUnderstanding(episodeId), signal),
+    enabled: inView,
     retry: false,
-    staleTime: 30_000,
+    staleTime: 60_000,
   });
 
-  if (isLoading || !data) {
+  if (!inView || isLoading || !data) {
     return (
-      <div className="space-y-1.5">
+      <div ref={containerRef} className="space-y-1.5">
         <div className="h-2 w-full rounded-full bg-chip overflow-hidden" />
         <div className="text-xs text-faint">Calculating understanding...</div>
       </div>
@@ -27,7 +40,7 @@ function EpisodeUnderstandingBar({ episodeId }: { episodeId: number }) {
   const { knownPct, learningPct } = computeBarSegments(data);
 
   return (
-    <div className="space-y-1.5">
+    <div ref={containerRef} className="space-y-1.5">
       <div className="flex items-center justify-between text-xs">
         <span className="font-semibold text-leaf-ink">
           {data.token_pct.toFixed(1)}% understood
