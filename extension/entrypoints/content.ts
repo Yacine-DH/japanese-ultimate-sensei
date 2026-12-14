@@ -126,6 +126,12 @@ import {
   findBestVideoInDocument,
   resolveOverlayMountTarget,
 } from '../src/lib/video';
+import {
+  BoundedMap,
+  BoundedSet,
+  shouldRunActivePlaybackTimers,
+  shouldRunVideoScan,
+} from '../src/lib/content-lifecycle';
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -170,7 +176,7 @@ export default defineContentScript({
     let llmStatusChecked = false;
     let explainRequestSeq = 0;
     const revealedTranslationLineIds = new Set<number>();
-    const explainCache = new Map<string, LineExplanation>();
+    const explainCache = new BoundedMap<string, LineExplanation>(100);
     const localWordStatusOverrides = new Map<number, WordStatus>();
     let translationPollComplete = false;
     let translationPollInFlight = false;
@@ -183,7 +189,7 @@ export default defineContentScript({
     let checkedUnconfiguredHint = false;
     let showingUnconfiguredHint = false;
     let pendingAutoAttachNotice: AutoAttachNotice | null = null;
-    const shownAutoAttachNoticeIds = new Set<string>();
+    const shownAutoAttachNoticeIds = new BoundedSet<string>(50);
     let overlayControlsEl: HTMLDivElement | null = null;
     let syncStatusEl: HTMLDivElement | null = null;
     let syncStatusTextEl: HTMLSpanElement | null = null;
@@ -201,7 +207,10 @@ export default defineContentScript({
     let activePopupLine: LineOut | null = null;
     let positionRafId: number | null = null;
     let videoResizeObserver: ResizeObserver | null = null;
-    const lookupCache = new Map<string, LookupResult>();
+    let scanIntervalId: ReturnType<typeof setInterval> | null = null;
+    let autoSyncIntervalId: ReturnType<typeof setInterval> | null = null;
+    let heartbeatIntervalId: ReturnType<typeof setInterval> | null = null;
+    const lookupCache = new BoundedMap<string, LookupResult>(250);
     const hoverIntent = new HoverIntentController<{ token: TokenOut; line: LineOut }>(() => ({
       hoverDelayMs: settings?.hoverDelayMs ?? DEFAULT_HOVER_CONFIG.hoverDelayMs,
       pauseOnHover: settings?.pauseOnHover ?? DEFAULT_HOVER_CONFIG.pauseOnHover,
@@ -1296,6 +1305,7 @@ export default defineContentScript({
         return;
       }
       checkedUnconfiguredHint = true;
+      syncLifecycleTimers();
       void api.claimUnconfiguredHint().then((res) => {
         if (
           !res.show ||
@@ -1333,6 +1343,7 @@ export default defineContentScript({
       const notice = pendingAutoAttachNotice;
       pendingAutoAttachNotice = null;
       shownAutoAttachNoticeIds.add(notice.id);
+      syncLifecycleTimers();
       void api.consumeAutoAttachNotice(notice.id);
 
       if (notice.kind === 'attached') {
@@ -1358,6 +1369,10 @@ export default defineContentScript({
     function queueAutoAttachNotice(notice: AutoAttachNotice | null | undefined): void {
       if (!notice || shownAutoAttachNoticeIds.has(notice.id)) return;
       pendingAutoAttachNotice = notice;
+      syncLifecycleTimers();
+      if (!currentVideo) {
+        scanForVideo();
+      }
       flushPendingAutoAttachNotice();
     }
 
@@ -2938,6 +2953,92 @@ export default defineContentScript({
       }
     }
 
+    function syncLifecycleTimers(): void {
+      const hasConnectedVideo = Boolean(currentVideo && currentVideo.isConnected);
+      const runScan =
+        settings !== null &&
+        shouldRunVideoScan({
+          tabOverlayEnabled,
+          episodeId: currentEpisodeId,
+          hasPendingNotice: pendingAutoAttachNotice !== null,
+          serverConfigured: isServerUrlConfigured(settings.serverUrl),
+          checkedUnconfiguredHint,
+          hasAttachedVideo: hasConnectedVideo,
+        });
+
+      if (runScan && scanIntervalId === null) {
+        scanIntervalId = setInterval(scanForVideo, 1500);
+      } else if (!runScan && scanIntervalId !== null) {
+        clearInterval(scanIntervalId);
+        scanIntervalId = null;
+      }
+
+      const runPlayback = shouldRunActivePlaybackTimers({
+        tabOverlayEnabled,
+        episodeId: currentEpisodeId,
+        hasConnectedVideo,
+      });
+
+      if (runPlayback && autoSyncIntervalId === null) {
+        autoSyncIntervalId = setInterval(() => {
+          tickBackgroundAutoSync(Date.now());
+        }, 1000);
+      } else if (!runPlayback && autoSyncIntervalId !== null) {
+        clearInterval(autoSyncIntervalId);
+        autoSyncIntervalId = null;
+      }
+
+      if (runPlayback && heartbeatIntervalId === null) {
+        heartbeatIntervalId = setInterval(() => {
+          const nowMs = Date.now();
+          if (currentVideo) {
+            dispatchWatchHeartbeat(watchHeartbeat.tick(nowMs));
+          }
+          tickTranslationRefresh(nowMs);
+        }, 5000);
+      } else if (!runPlayback && heartbeatIntervalId !== null) {
+        clearInterval(heartbeatIntervalId);
+        heartbeatIntervalId = null;
+      }
+    }
+
+    function detachCurrentVideo(): void {
+      const prevVideo = currentVideo;
+      if (!prevVideo) return;
+      cancelAutoSync('episode_changed');
+      prevVideo.removeEventListener('timeupdate', syncSubtitleFrame);
+      prevVideo.removeEventListener('seeked', handleVideoSeeked);
+      prevVideo.removeEventListener('play', handleVideoPlay);
+      prevVideo.removeEventListener('playing', handleVideoPlay);
+      prevVideo.removeEventListener('pause', handleVideoPause);
+      prevVideo.removeEventListener('ended', handleVideoEnded);
+      prevVideo.removeEventListener('waiting', handleVideoBuffering);
+      prevVideo.removeEventListener('stalled', handleVideoBuffering);
+      prevVideo.removeEventListener('volumechange', handleVideoVolumeChange);
+      flushWatchHeartbeat(Date.now(), false);
+      stopFrameLoop();
+      if (videoResizeObserver) {
+        videoResizeObserver.disconnect();
+        videoResizeObserver = null;
+      }
+      if (positionRafId !== null) {
+        window.cancelAnimationFrame(positionRafId);
+        positionRafId = null;
+      }
+      isVideoBuffering = false;
+      slowReplayState = null;
+      pausedByHover = false;
+      pausedByExplain = false;
+      closeHoverPopup();
+      closeMissedWordsPanel();
+      closeExplainPanel();
+      currentVideo = null;
+      prevActiveLineIds = [];
+      renderedLinesKey = null;
+      renderLines([]);
+      syncOverlayControlsVisibility();
+    }
+
     function applyTabState(episodeId: number | null, enabled: boolean): void {
       const nextEnabled = enabled && episodeId !== null;
       if (episodeId !== currentEpisodeId || !nextEnabled) {
@@ -2946,33 +3047,25 @@ export default defineContentScript({
       }
       if (episodeId !== currentEpisodeId) {
         backgroundSyncScheduler.resetForEpisode(episodeId);
+        explainCache.clear();
       }
       currentEpisodeId = episodeId;
       tabOverlayEnabled = nextEnabled;
+      if (nextEnabled && !currentVideo) {
+        scanForVideo();
+      }
       syncOverlayControlsVisibility();
       syncWatchHeartbeat();
       void maybeLoadTranscript();
+      syncLifecycleTimers();
     }
 
     function scanForVideo(): void {
-      const best = findBestVideoInDocument(document);
+      const rawBest = findBestVideoInDocument(document);
+      const best = rawBest && rawBest.isConnected ? rawBest : null;
       if (best && best !== currentVideo) {
         if (currentVideo) {
-          cancelAutoSync('episode_changed');
-          currentVideo.removeEventListener('timeupdate', syncSubtitleFrame);
-          currentVideo.removeEventListener('seeked', handleVideoSeeked);
-          currentVideo.removeEventListener('play', handleVideoPlay);
-          currentVideo.removeEventListener('playing', handleVideoPlay);
-          currentVideo.removeEventListener('pause', handleVideoPause);
-          currentVideo.removeEventListener('ended', handleVideoEnded);
-          currentVideo.removeEventListener('waiting', handleVideoBuffering);
-          currentVideo.removeEventListener('stalled', handleVideoBuffering);
-          currentVideo.removeEventListener('volumechange', handleVideoVolumeChange);
-          flushWatchHeartbeat(Date.now(), false);
-        }
-        stopFrameLoop();
-        if (videoResizeObserver) {
-          videoResizeObserver.disconnect();
+          detachCurrentVideo();
         }
         isVideoBuffering = false;
         backgroundSyncScheduler.resetForVideo();
@@ -2998,6 +3091,10 @@ export default defineContentScript({
         void maybeLoadTranscript();
         startFrameLoop();
         syncWatchHeartbeat();
+        syncLifecycleTimers();
+      } else if (currentVideo && (!best || !currentVideo.isConnected)) {
+        detachCurrentVideo();
+        syncLifecycleTimers();
       } else if (currentVideo) {
         updateOverlayPosition(currentVideo);
       }
@@ -3189,6 +3286,7 @@ export default defineContentScript({
         if (msg.state.episodeId !== currentEpisodeId) {
           missedPromptedEpisodeId = null;
           revealedTranslationLineIds.clear();
+          explainCache.clear();
           closeMissedWordsPanel();
           closeExplainPanel();
         }
@@ -3256,21 +3354,28 @@ export default defineContentScript({
       if (tabState.pageUrl) {
         currentTabPageUrl = tabState.pageUrl;
       }
-      scanForVideo();
+      if (
+        tabState.autoAttachNotice &&
+        !shownAutoAttachNoticeIds.has(tabState.autoAttachNotice.id)
+      ) {
+        pendingAutoAttachNotice = tabState.autoAttachNotice;
+      }
       applyTabState(tabState.episodeId, tabState.enabled);
       applyOverlayPlacement();
-      queueAutoAttachNotice(tabState.autoAttachNotice);
-      setInterval(scanForVideo, 1500);
-      setInterval(() => {
-        tickBackgroundAutoSync(Date.now());
-      }, 1000);
-      setInterval(() => {
-        const nowMs = Date.now();
-        if (currentVideo) {
-          dispatchWatchHeartbeat(watchHeartbeat.tick(nowMs));
-        }
-        tickTranslationRefresh(nowMs);
-      }, 5000);
+      if (
+        shouldRunVideoScan({
+          tabOverlayEnabled,
+          episodeId: currentEpisodeId,
+          hasPendingNotice: pendingAutoAttachNotice !== null,
+          serverConfigured: isServerUrlConfigured(initial.serverUrl),
+          checkedUnconfiguredHint,
+          hasAttachedVideo: Boolean(currentVideo && currentVideo.isConnected),
+        })
+      ) {
+        scanForVideo();
+      }
+      flushPendingAutoAttachNotice();
+      syncLifecycleTimers();
     });
   },
 });
