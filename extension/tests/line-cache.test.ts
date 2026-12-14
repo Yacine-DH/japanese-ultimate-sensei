@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EpisodeOut, LineOut } from '../src/api/client';
 import {
+  DEFAULT_MAX_CACHED_EPISODES,
   EpisodeTranscriptCache,
   type SessionStorageLike,
   shouldLoadTranscriptForFrame,
@@ -255,5 +256,71 @@ describe('lazy transcript loading and background cache (#3)', () => {
     expect(await cache.noteTranslationProgress(12, 1)).toBe(false);
     await cache.getLines(12, fetcher);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('enforces 5-episode LRU eviction in RAM and sessionStorage and respects cold-restart recency', async () => {
+    const store = new Map<string, unknown>();
+    const session: SessionStorageLike = {
+      async get(key) {
+        return store.has(key) ? { [key]: store.get(key) } : {};
+      },
+      async set(items) {
+        for (const [k, v] of Object.entries(items)) {
+          store.set(k, v);
+        }
+      },
+      async remove(key) {
+        store.delete(key);
+      },
+    };
+
+    expect(DEFAULT_MAX_CACHED_EPISODES).toBe(5);
+    const cache = new EpisodeTranscriptCache(session);
+    const fetchEp = vi.fn(async (id: number) => ({
+      ok: true,
+      status: 200,
+      data: makeEpisode(id),
+    }));
+    const fetchLines = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      data: makeLines(),
+    }));
+
+    // Cache episodes 1..5
+    for (let id = 1; id <= 5; id++) {
+      await cache.getEpisode(id, () => fetchEp(id));
+      await cache.getLines(id, fetchLines);
+    }
+    expect(fetchEp).toHaveBeenCalledTimes(5);
+    expect(fetchLines).toHaveBeenCalledTimes(5);
+
+    // Touch episode 1 so episode 2 becomes least recently used.
+    await cache.getLines(1, fetchLines);
+    expect(fetchLines).toHaveBeenCalledTimes(5);
+
+    // Cache episode 6 -> evicts episode 2 from both RAM and sessionStorage.
+    await cache.getEpisode(6, () => fetchEp(6));
+    await cache.getLines(6, fetchLines);
+    expect(store.has('sensei_cache_ep_2')).toBe(false);
+    expect(store.has('sensei_cache_lines_2')).toBe(false);
+    expect(store.has('sensei_cache_ep_1')).toBe(true);
+    expect(store.has('sensei_cache_lines_1')).toBe(true);
+
+    // Re-requesting episode 2 must refetch, while episode 1 hits cache.
+    await cache.getLines(1, fetchLines);
+    expect(fetchLines).toHaveBeenCalledTimes(6); // only 1..6 so far
+    await cache.getLines(2, fetchLines);
+    expect(fetchLines).toHaveBeenCalledTimes(7); // episode 2 refetched, evicting episode 3
+    expect(store.has('sensei_cache_lines_3')).toBe(false);
+
+    // Cold service worker restart reads persisted LRU order: touching ep 4 makes ep 5 oldest.
+    const restarted = new EpisodeTranscriptCache(session);
+    await restarted.getLines(4, fetchLines);
+    expect(fetchLines).toHaveBeenCalledTimes(7); // cache hit in sessionStorage
+    await restarted.getLines(7, fetchLines);
+    expect(fetchLines).toHaveBeenCalledTimes(8);
+    expect(store.has('sensei_cache_lines_5')).toBe(false);
+    expect(store.has('sensei_cache_lines_4')).toBe(true);
   });
 });

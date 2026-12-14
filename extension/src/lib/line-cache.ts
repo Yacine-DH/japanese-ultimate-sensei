@@ -15,6 +15,8 @@ export interface SessionStorageLike {
 }
 
 const CACHED_LINE_IDS_KEY = 'sensei_cache_line_ids';
+const CACHED_EPISODE_LRU_KEY = 'sensei_cache_lru_ids';
+export const DEFAULT_MAX_CACHED_EPISODES = 5;
 
 export class EpisodeTranscriptCache {
   private readonly episodes = new Map<number, EpisodeOut>();
@@ -28,9 +30,15 @@ export class EpisodeTranscriptCache {
     Promise<ApiCallResponse<LineOut[]>>
   >();
   private readonly sessionStorage: SessionStorageLike | null;
+  private readonly maxEpisodes: number;
+  private lruOrder: number[] = [];
 
-  constructor(sessionStorage: SessionStorageLike | null = null) {
+  constructor(
+    sessionStorage: SessionStorageLike | null = null,
+    maxEpisodes: number = DEFAULT_MAX_CACHED_EPISODES,
+  ) {
     this.sessionStorage = sessionStorage;
+    this.maxEpisodes = Math.max(1, Math.floor(maxEpisodes));
   }
 
   private epKey(episodeId: number): string {
@@ -41,24 +49,38 @@ export class EpisodeTranscriptCache {
     return `sensei_cache_lines_${episodeId}`;
   }
 
-  private async readCachedLineIds(): Promise<number[]> {
-    const ids = new Set<number>(this.lines.keys());
+  private async readIdList(key: string, seedIds: Iterable<number>): Promise<number[]> {
+    const ordered: number[] = [];
+    const seen = new Set<number>();
+    const pushUnique = (id: unknown) => {
+      if (typeof id === 'number' && Number.isInteger(id) && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    };
+
     if (this.sessionStorage) {
       try {
-        const stored = await this.sessionStorage.get(CACHED_LINE_IDS_KEY);
-        const raw = stored?.[CACHED_LINE_IDS_KEY];
+        const stored = await this.sessionStorage.get(key);
+        const raw = stored?.[key];
         if (Array.isArray(raw)) {
           for (const item of raw) {
-            if (typeof item === 'number' && Number.isInteger(item)) {
-              ids.add(item);
-            }
+            pushUnique(item);
           }
         }
       } catch {
         // Ignore session storage errors
       }
     }
-    return Array.from(ids);
+
+    for (const id of seedIds) {
+      pushUnique(id);
+    }
+    return ordered;
+  }
+
+  private async readCachedLineIds(): Promise<number[]> {
+    return this.readIdList(CACHED_LINE_IDS_KEY, this.lines.keys());
   }
 
   private async recordCachedLineId(episodeId: number): Promise<void> {
@@ -81,6 +103,84 @@ export class EpisodeTranscriptCache {
       await this.sessionStorage.set({ [CACHED_LINE_IDS_KEY]: ids });
     } catch {
       // Ignore session storage errors
+    }
+  }
+
+  private async readLruOrder(): Promise<number[]> {
+    const persisted = await this.readIdList(CACHED_EPISODE_LRU_KEY, []);
+    if (persisted.length > 0) {
+      const merged = [...persisted];
+      for (const id of this.lruOrder) {
+        if (!merged.includes(id)) merged.push(id);
+      }
+      for (const id of this.episodes.keys()) {
+        if (!merged.includes(id)) merged.push(id);
+      }
+      for (const id of this.lines.keys()) {
+        if (!merged.includes(id)) merged.push(id);
+      }
+      return merged;
+    }
+    const fallback = await this.readIdList(CACHED_LINE_IDS_KEY, [
+      ...this.lruOrder,
+      ...this.episodes.keys(),
+      ...this.lines.keys(),
+    ]);
+    return fallback;
+  }
+
+  private async evictEpisodeStorage(episodeId: number): Promise<void> {
+    this.episodes.delete(episodeId);
+    this.lines.delete(episodeId);
+    if (this.sessionStorage?.remove) {
+      try {
+        await this.sessionStorage.remove(this.epKey(episodeId));
+        await this.sessionStorage.remove(this.linesKey(episodeId));
+      } catch {
+        // Ignore session storage errors
+      }
+    }
+  }
+
+  private async touchEpisodeLru(episodeId: number): Promise<void> {
+    const currentOrder = await this.readLruOrder();
+    const nextOrder = currentOrder.filter((id) => id !== episodeId);
+    nextOrder.push(episodeId);
+
+    const evicted: number[] = [];
+    while (nextOrder.length > this.maxEpisodes) {
+      const oldest = nextOrder.shift();
+      if (oldest === undefined) break;
+      evicted.push(oldest);
+      await this.evictEpisodeStorage(oldest);
+    }
+
+    this.lruOrder = nextOrder;
+
+    if (this.sessionStorage) {
+      try {
+        await this.sessionStorage.set({ [CACHED_EPISODE_LRU_KEY]: nextOrder });
+        if (evicted.length > 0) {
+          const evictedSet = new Set(evicted);
+          const lineIds = (await this.readCachedLineIds()).filter((id) => !evictedSet.has(id));
+          await this.sessionStorage.set({ [CACHED_LINE_IDS_KEY]: lineIds });
+        }
+      } catch {
+        // Ignore session storage errors
+      }
+    }
+  }
+
+  private async removeFromLru(episodeId: number): Promise<void> {
+    const currentOrder = await this.readLruOrder();
+    const nextOrder = currentOrder.filter((id) => id !== episodeId);
+    this.lruOrder = nextOrder;
+    if (this.sessionStorage) {
+      try {
+        await this.sessionStorage.set({ [CACHED_EPISODE_LRU_KEY]: nextOrder });
+      } catch {
+        // Ignore session storage errors
+      }
     }
   }
 
@@ -112,6 +212,7 @@ export class EpisodeTranscriptCache {
   ): Promise<ApiCallResponse<EpisodeOut>> {
     const cached = this.episodes.get(episodeId);
     if (cached) {
+      await this.touchEpisodeLru(episodeId);
       return { ok: true, status: 200, data: cached };
     }
 
@@ -122,6 +223,7 @@ export class EpisodeTranscriptCache {
         const ep = stored?.[key] as EpisodeOut | undefined;
         if (ep && typeof ep.id === 'number') {
           this.episodes.set(episodeId, ep);
+          await this.touchEpisodeLru(episodeId);
           return { ok: true, status: 200, data: ep };
         }
       } catch {
@@ -145,6 +247,7 @@ export class EpisodeTranscriptCache {
               // Ignore quota/session errors
             }
           }
+          await this.touchEpisodeLru(episodeId);
         }
         return res;
       })
@@ -162,6 +265,7 @@ export class EpisodeTranscriptCache {
   ): Promise<ApiCallResponse<LineOut[]>> {
     const cached = this.lines.get(episodeId);
     if (cached) {
+      await this.touchEpisodeLru(episodeId);
       return { ok: true, status: 200, data: cached };
     }
 
@@ -172,6 +276,7 @@ export class EpisodeTranscriptCache {
         const storedLines = stored?.[key] as LineOut[] | undefined;
         if (Array.isArray(storedLines)) {
           this.lines.set(episodeId, storedLines);
+          await this.touchEpisodeLru(episodeId);
           return { ok: true, status: 200, data: storedLines };
         }
       } catch {
@@ -196,6 +301,7 @@ export class EpisodeTranscriptCache {
               // Ignore quota/session errors
             }
           }
+          await this.touchEpisodeLru(episodeId);
         }
         return res;
       })
@@ -269,6 +375,7 @@ export class EpisodeTranscriptCache {
         // Ignore session storage errors
       }
     }
+    await this.touchEpisodeLru(episode.id);
   }
 
   async updateEpisodeOffset(episodeId: number, subOffsetMs: number): Promise<void> {
@@ -306,17 +413,9 @@ export class EpisodeTranscriptCache {
   }
 
   async invalidateEpisode(episodeId: number): Promise<void> {
-    this.episodes.delete(episodeId);
-    this.lines.delete(episodeId);
-    if (this.sessionStorage?.remove) {
-      try {
-        await this.sessionStorage.remove(this.epKey(episodeId));
-        await this.sessionStorage.remove(this.linesKey(episodeId));
-      } catch {
-        // Ignore session storage errors
-      }
-    }
+    await this.evictEpisodeStorage(episodeId);
     await this.removeCachedLineId(episodeId);
+    await this.removeFromLru(episodeId);
   }
 }
 
