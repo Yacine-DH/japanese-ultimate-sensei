@@ -70,32 +70,30 @@ import {
   formatAutoAttachFailureNotice,
   formatAutoAttachSuccessToast,
   removeMappingsForDetach,
-  type TabTitleWatchState,
 } from '../src/lib/auto-attach';
 import {
   AudioUnavailableHintTracker,
   AutoSyncStatusStore,
 } from '../src/lib/auto-sync';
+import {
+  type AlarmsApiLike,
+  BackgroundTabStateStore,
+  DEFAULT_NOTICE_TTL_MS,
+  setupAnkiRetryAlarm,
+} from '../src/lib/background-state';
 import { EpisodeTranscriptCache, type SessionStorageLike } from '../src/lib/line-cache';
 import { BackgroundNativeUpdater, type PopupUpdateUiState } from '../src/lib/native-updater';
 import { UnconfiguredServerHintTracker } from '../src/lib/server-hint';
 import { getSettings, isServerUrlConfigured, saveSettings } from '../src/lib/settings';
 import { normalizePageUrlPattern } from '../src/lib/url-mapping';
 
-interface TabOverride {
-  pattern: string | null;
-  episodeId: number | null;
-  enabled: boolean;
+function getAlarmsApi(): AlarmsApiLike | null {
+  const g = globalThis as unknown as {
+    browser?: { alarms?: AlarmsApiLike };
+    chrome?: { alarms?: AlarmsApiLike };
+  };
+  return g.browser?.alarms ?? g.chrome?.alarms ?? null;
 }
-
-interface PendingNoticeEntry {
-  pattern: string;
-  notice: AutoAttachNotice;
-  createdAt: number;
-}
-
-const NOTICE_TTL_MS = 30_000;
-const MANUAL_SEARCH_FLAG_TTL_MS = 30_000;
 
 function getSessionStorage(): SessionStorageLike | null {
   const g = globalThis as unknown as {
@@ -161,18 +159,15 @@ async function tryOpenOptionsPage(): Promise<boolean> {
 export default defineBackground(() => {
   markAsBackgroundContext();
 
-  const tabOverrides = new Map<number, TabOverride>();
-  const lastTabPattern = new Map<number, string | null>();
-  const tabTitleWatch = new Map<number, TabTitleWatchState>();
+  const tabStateStore = new BackgroundTabStateStore(getSessionStorage());
   const inFlightAutoAttach = new Map<string, Promise<TriggerAutoAttachResponse>>();
   const attemptedAutoAttach = new Map<number, string>();
-  const pendingNotices = new Map<number, PendingNoticeEntry>();
-  const manualSearchTabs = new Map<number, number>();
   const transcriptCache = new EpisodeTranscriptCache(getSessionStorage());
   const unconfiguredHintTracker = new UnconfiguredServerHintTracker(getSessionStorage());
   const audioUnavailableHintTracker = new AudioUnavailableHintTracker(getSessionStorage());
   const autoSyncStatusStore = new AutoSyncStatusStore(getSessionStorage());
   const ankiQueue = new AnkiPushQueue(getLocalStorage());
+  void tabStateStore.ensureHydrated();
 
   async function broadcastNativeUpdateState(state: PopupUpdateUiState): Promise<void> {
     try {
@@ -233,22 +228,22 @@ export default defineBackground(() => {
     });
   }
 
-  // Opportunistically retry queued Anki cards when the background worker starts & periodically.
+  // Opportunistically retry queued Anki cards on startup & via MV3 alarms across SW restarts.
   void flushAnkiQueueNow();
-  setInterval(() => {
+  setupAnkiRetryAlarm(getAlarmsApi(), () => {
     void ankiQueue.list().then((items) => {
       if (items.length > 0) {
         void flushAnkiQueueNow();
       }
     });
-  }, 60_000);
+  });
 
   function getActiveNotice(tabId: number | null, pattern: string | null): AutoAttachNotice | null {
     if (tabId === null || !pattern) return null;
-    const entry = pendingNotices.get(tabId);
+    const entry = tabStateStore.getPendingNotice(tabId);
     if (!entry) return null;
-    if (entry.pattern !== pattern || Date.now() - entry.createdAt > NOTICE_TTL_MS) {
-      pendingNotices.delete(tabId);
+    if (entry.pattern !== pattern || Date.now() - entry.createdAt > DEFAULT_NOTICE_TTL_MS) {
+      tabStateStore.deletePendingNotice(tabId);
       return null;
     }
     return entry.notice;
@@ -258,13 +253,14 @@ export default defineBackground(() => {
     tabId: number | null,
     pageUrl: string,
   ): Promise<TabEpisodeState> {
+    await tabStateStore.ensureHydrated();
     const settings = await getSettings();
     const pattern = normalizePageUrlPattern(pageUrl);
     const mappedEpisodeId = pattern ? (settings.urlMappings[pattern] ?? null) : null;
-    const rawOverride = tabId !== null ? tabOverrides.get(tabId) : undefined;
+    const rawOverride = tabId !== null ? tabStateStore.getTabOverride(tabId) : undefined;
     const override = rawOverride && rawOverride.pattern === pattern ? rawOverride : undefined;
     if (rawOverride && rawOverride.pattern !== pattern && tabId !== null) {
-      tabOverrides.delete(tabId);
+      tabStateStore.deleteTabOverride(tabId);
     }
 
     const autoKey = tabId !== null && pattern ? `${tabId}:${pattern}` : null;
@@ -369,6 +365,7 @@ export default defineBackground(() => {
     pageTitle: string,
     forceRetry = false,
   ): Promise<TriggerAutoAttachResponse> {
+    await tabStateStore.ensureHydrated();
     const settings = await getSettings();
     if (!isServerUrlConfigured(settings.serverUrl)) {
       return { status: 'skipped' };
@@ -379,7 +376,7 @@ export default defineBackground(() => {
       return { status: 'skipped' };
     }
 
-    const existingOverride = tabOverrides.get(tabId);
+    const existingOverride = tabStateStore.getTabOverride(tabId);
     if (existingOverride && existingOverride.pattern === pattern) {
       return { status: 'skipped' };
     }
@@ -417,7 +414,7 @@ export default defineBackground(() => {
       });
 
       // Respect any manual action taken by the user while /episodes/auto was in flight.
-      const overrideNow = tabOverrides.get(tabId);
+      const overrideNow = tabStateStore.getTabOverride(tabId);
       if (overrideNow && overrideNow.pattern === decision.pattern) {
         return { status: 'skipped' };
       }
@@ -443,7 +440,7 @@ export default defineBackground(() => {
           kind: 'attached',
           title: formatAutoAttachSuccessToast(res.data),
         };
-        pendingNotices.set(tabId, {
+        tabStateStore.setPendingNotice(tabId, {
           pattern: decision.pattern,
           notice,
           createdAt: Date.now(),
@@ -475,7 +472,7 @@ export default defineBackground(() => {
             hint: failure.hint,
             actionLabel: failure.actionLabel,
           };
-          pendingNotices.set(tabId, {
+          tabStateStore.setPendingNotice(tabId, {
             pattern: decision.pattern,
             notice,
             createdAt: Date.now(),
@@ -500,55 +497,56 @@ export default defineBackground(() => {
   }
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    const currentUrl = changeInfo.url ?? tab.url ?? '';
-    const pattern = normalizePageUrlPattern(currentUrl);
-    const prevPattern = lastTabPattern.get(tabId) ?? null;
+    void (async () => {
+      await tabStateStore.ensureHydrated();
+      const currentUrl = changeInfo.url ?? tab.url ?? '';
+      const pattern = normalizePageUrlPattern(currentUrl);
+      const prevPattern = tabStateStore.getLastTabPattern(tabId);
 
-    if (changeInfo.url) {
-      if (pattern !== prevPattern) {
-        lastTabPattern.set(tabId, pattern);
-        const prevOverride = tabOverrides.get(tabId);
-        if (prevOverride && prevOverride.pattern !== pattern) {
-          tabOverrides.delete(tabId);
+      if (changeInfo.url) {
+        if (pattern !== prevPattern) {
+          tabStateStore.setLastTabPattern(tabId, pattern);
+          const prevOverride = tabStateStore.getTabOverride(tabId);
+          if (prevOverride && prevOverride.pattern !== pattern) {
+            tabStateStore.deleteTabOverride(tabId);
+          }
+          attemptedAutoAttach.delete(tabId);
+          tabStateStore.deletePendingNotice(tabId);
+
+          // On SPA navigation, push the new URL's state immediately so stale subtitles clear
+          // (or switch immediately if the target URL already has an exact mapping).
+          void resolveTabState(tabId, currentUrl).then((state) => notifyTabState(tabId, state));
         }
+      } else if (changeInfo.status === 'loading') {
+        // Full page reload: allow auto-attach to run again if unattached.
         attemptedAutoAttach.delete(tabId);
-        pendingNotices.delete(tabId);
-
-        // On SPA navigation, push the new URL's state immediately so stale subtitles clear
-        // (or switch immediately if the target URL already has an exact mapping).
-        void resolveTabState(tabId, currentUrl).then((state) => notifyTabState(tabId, state));
       }
-    } else if (changeInfo.status === 'loading') {
-      // Full page reload: allow auto-attach to run again if unattached.
-      attemptedAutoAttach.delete(tabId);
-    }
 
-    const { nextState, readiness } = advanceTabTitleWatch({
-      prevState: tabTitleWatch.get(tabId),
-      pageUrl: currentUrl,
-      tabTitle: changeInfo.title ?? tab.title ?? '',
-      tabStatus: tab.status,
-      urlChanged: Boolean(changeInfo.url),
-      titleChanged: Boolean(changeInfo.title),
-      nowMs: Date.now(),
-    });
-    tabTitleWatch.set(tabId, nextState);
+      const { nextState, readiness } = advanceTabTitleWatch({
+        prevState: tabStateStore.getTabTitleWatch(tabId),
+        pageUrl: currentUrl,
+        tabTitle: changeInfo.title ?? tab.title ?? '',
+        tabStatus: tab.status,
+        urlChanged: Boolean(changeInfo.url),
+        titleChanged: Boolean(changeInfo.title),
+        nowMs: Date.now(),
+      });
+      tabStateStore.setTabTitleWatch(tabId, nextState);
 
-    if (!pattern) return;
-    if (changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) {
-      if (readiness === 'ready') {
-        void runAutoAttachForTab(tabId, currentUrl, changeInfo.title ?? tab.title ?? '');
+      if (!pattern) return;
+      if (changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) {
+        if (readiness === 'ready') {
+          void runAutoAttachForTab(tabId, currentUrl, changeInfo.title ?? tab.title ?? '');
+        }
       }
-    }
+    })();
   });
 
   browser.tabs.onRemoved.addListener((tabId) => {
-    tabOverrides.delete(tabId);
-    lastTabPattern.delete(tabId);
-    tabTitleWatch.delete(tabId);
     attemptedAutoAttach.delete(tabId);
-    pendingNotices.delete(tabId);
-    manualSearchTabs.delete(tabId);
+    void tabStateStore.ensureHydrated().then(() => {
+      tabStateStore.clearTab(tabId);
+    });
   });
 
   browser.runtime.onMessage.addListener(
@@ -810,7 +808,7 @@ export default defineBackground(() => {
           const state = await resolveTabState(tabId, pageUrl);
           if (tabId !== null && sender.tab?.id === tabId && pageUrl) {
             const { nextState, readiness } = advanceTabTitleWatch({
-              prevState: tabTitleWatch.get(tabId),
+              prevState: tabStateStore.getTabTitleWatch(tabId),
               pageUrl,
               tabTitle: sender.tab?.title ?? '',
               tabStatus: sender.tab?.status,
@@ -818,8 +816,8 @@ export default defineBackground(() => {
               titleChanged: false,
               nowMs: Date.now(),
             });
-            tabTitleWatch.set(tabId, nextState);
-            lastTabPattern.set(tabId, state.pattern);
+            tabStateStore.setTabTitleWatch(tabId, nextState);
+            tabStateStore.setLastTabPattern(tabId, state.pattern);
 
             // Opportunistically trigger auto-attach when a content script boots on an unattached tab
             // (handles worker restarts or already-loaded pages when the extension reloads).
@@ -833,9 +831,10 @@ export default defineBackground(() => {
 
       if (isSetTabStateMessage(message)) {
         return (async () => {
+          await tabStateStore.ensureHydrated();
           const settings = await getSettings();
           const pattern = normalizePageUrlPattern(message.pageUrl);
-          pendingNotices.delete(message.tabId);
+          tabStateStore.deletePendingNotice(message.tabId);
 
           if (message.episodeId !== null) {
             await rememberEpisodeMappings(message.pageUrl, message.episodeId, message.animeId);
@@ -853,18 +852,18 @@ export default defineBackground(() => {
             }
           }
 
-          tabOverrides.set(message.tabId, {
+          tabStateStore.setTabOverride(message.tabId, {
             pattern,
             episodeId: message.episodeId,
             enabled: message.enabled && message.episodeId !== null,
           });
-          lastTabPattern.set(message.tabId, pattern);
+          tabStateStore.setLastTabPattern(message.tabId, pattern);
 
           // Seed the tab's title watch so a subsequent SPA next-episode transition knows this page's title.
           const currentTab = await browser.tabs.get(message.tabId).catch(() => null);
           if (currentTab?.title) {
             const { nextState } = advanceTabTitleWatch({
-              prevState: tabTitleWatch.get(message.tabId),
+              prevState: tabStateStore.getTabTitleWatch(message.tabId),
               pageUrl: message.pageUrl,
               tabTitle: currentTab.title,
               tabStatus: currentTab.status,
@@ -872,8 +871,10 @@ export default defineBackground(() => {
               titleChanged: false,
               nowMs: Date.now(),
             });
-            tabTitleWatch.set(message.tabId, nextState);
+            tabStateStore.setTabTitleWatch(message.tabId, nextState);
           }
+
+          await tabStateStore.flush();
 
           const state: TabEpisodeState = {
             tabId: message.tabId,
@@ -889,27 +890,32 @@ export default defineBackground(() => {
       }
 
       if (isTriggerAutoAttachMessage(message)) {
-        const { nextState, readiness } = advanceTabTitleWatch({
-          prevState: tabTitleWatch.get(message.tabId),
-          pageUrl: message.pageUrl,
-          tabTitle: message.pageTitle,
-          tabStatus: 'complete',
-          urlChanged: false,
-          titleChanged: false,
-          nowMs: Date.now(),
-        });
-        tabTitleWatch.set(message.tabId, nextState);
-        if (readiness !== 'ready') {
-          return Promise.resolve({ status: 'skipped' } satisfies TriggerAutoAttachResponse);
-        }
-        return runAutoAttachForTab(message.tabId, message.pageUrl, message.pageTitle, false);
+        return (async () => {
+          await tabStateStore.ensureHydrated();
+          const { nextState, readiness } = advanceTabTitleWatch({
+            prevState: tabStateStore.getTabTitleWatch(message.tabId),
+            pageUrl: message.pageUrl,
+            tabTitle: message.pageTitle,
+            tabStatus: 'complete',
+            urlChanged: false,
+            titleChanged: false,
+            nowMs: Date.now(),
+          });
+          tabStateStore.setTabTitleWatch(message.tabId, nextState);
+          if (readiness !== 'ready') {
+            return { status: 'skipped' } satisfies TriggerAutoAttachResponse;
+          }
+          return runAutoAttachForTab(message.tabId, message.pageUrl, message.pageTitle, false);
+        })();
       }
 
       if (isOpenPopupSearchMessage(message)) {
         return (async (): Promise<OpenPopupSearchResponse> => {
+          await tabStateStore.ensureHydrated();
           const tabId = sender.tab?.id;
           if (typeof tabId === 'number') {
-            manualSearchTabs.set(tabId, Date.now());
+            tabStateStore.setManualSearchTab(tabId, Date.now());
+            await tabStateStore.flush();
           }
           const ok = await tryOpenActionPopup();
           return { ok };
@@ -917,22 +923,25 @@ export default defineBackground(() => {
       }
 
       if (isConsumeManualSearchFlagMessage(message)) {
-        const ts = manualSearchTabs.get(message.tabId);
-        manualSearchTabs.delete(message.tabId);
-        const openManualSearch =
-          typeof ts === 'number' && Date.now() - ts <= MANUAL_SEARCH_FLAG_TTL_MS;
-        return Promise.resolve({ openManualSearch });
+        return (async () => {
+          await tabStateStore.ensureHydrated();
+          const openManualSearch = tabStateStore.consumeManualSearchTab(message.tabId);
+          return { openManualSearch };
+        })();
       }
 
       if (isConsumeAutoAttachNoticeMessage(message)) {
-        const tabId = sender.tab?.id;
-        if (typeof tabId === 'number') {
-          const entry = pendingNotices.get(tabId);
-          if (entry && entry.notice.id === message.noticeId) {
-            pendingNotices.delete(tabId);
+        return (async () => {
+          await tabStateStore.ensureHydrated();
+          const tabId = sender.tab?.id;
+          if (typeof tabId === 'number') {
+            const entry = tabStateStore.getPendingNotice(tabId);
+            if (entry && entry.notice.id === message.noticeId) {
+              tabStateStore.deletePendingNotice(tabId);
+            }
           }
-        }
-        return Promise.resolve({ ok: true });
+          return { ok: true };
+        })();
       }
 
       if (isStartNativeUpdateMessage(message)) {
