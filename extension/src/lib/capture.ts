@@ -461,24 +461,32 @@ export async function saveWordWithSceneCapture(params: {
   if (recorded.audio) pieces.push(recorded.audio);
   if (recorded.clip) pieces.push(recorded.clip);
 
+  const uploadedPieces = await Promise.all(
+    pieces.map(async (piece) => {
+      try {
+        const contentBase64 = await encode(piece.blob);
+        const res = await params.uploader.uploadMedia({
+          kind: piece.kind,
+          filename: piece.filename,
+          mimeType: piece.mimeType,
+          contentBase64,
+        });
+        if (res.ok && res.data) {
+          return { id: res.data.id, kind: piece.kind };
+        }
+      } catch {
+        // Never block card creation if an optional media upload fails
+      }
+      return null;
+    }),
+  );
+
   const mediaIds: number[] = [];
   const capturedKinds: MediaKind[] = [];
-
-  for (const piece of pieces) {
-    try {
-      const contentBase64 = await encode(piece.blob);
-      const res = await params.uploader.uploadMedia({
-        kind: piece.kind,
-        filename: piece.filename,
-        mimeType: piece.mimeType,
-        contentBase64,
-      });
-      if (res.ok && res.data) {
-        mediaIds.push(res.data.id);
-        capturedKinds.push(piece.kind);
-      }
-    } catch {
-      // Never block card creation if an optional media upload fails
+  for (const item of uploadedPieces) {
+    if (item) {
+      mediaIds.push(item.id);
+      capturedKinds.push(item.kind);
     }
   }
 

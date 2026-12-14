@@ -84,6 +84,56 @@ export function buildAuthHeaders(
   return headers;
 }
 
+export function extractApiErrorDetail(parsed: unknown, status: number): string {
+  if (typeof parsed === 'object' && parsed !== null && 'detail' in parsed) {
+    const detail = (parsed as { detail: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail;
+    }
+    if (Array.isArray(detail) && detail.length > 0) {
+      const msgs = detail
+        .map((item) => {
+          if (typeof item === 'object' && item !== null) {
+            const obj = item as { msg?: unknown; loc?: unknown };
+            const msg = typeof obj.msg === 'string' && obj.msg.trim() ? obj.msg.trim() : '';
+            const loc = Array.isArray(obj.loc)
+              ? obj.loc
+                  .filter((p) => (typeof p === 'string' || typeof p === 'number') && p !== 'body')
+                  .join('.')
+              : '';
+            if (msg && loc) return `${loc}: ${msg}`;
+            if (msg) return msg;
+            try {
+              return JSON.stringify(item);
+            } catch {
+              return '';
+            }
+          }
+          return typeof item === 'string' ? item : String(item);
+        })
+        .filter(Boolean);
+      if (msgs.length > 0) {
+        return msgs.join('; ');
+      }
+    }
+    if (detail !== null && detail !== undefined) {
+      if (typeof detail === 'object') {
+        try {
+          return JSON.stringify(detail);
+        } catch {
+          return `HTTP ${status}`;
+        }
+      }
+      const str = String(detail).trim();
+      if (str) return str;
+    }
+  }
+  if (typeof parsed === 'string' && parsed.trim()) {
+    return parsed.trim();
+  }
+  return `HTTP ${status}`;
+}
+
 export async function apiRequest<T>(
   path: string,
   options?: {
@@ -126,13 +176,7 @@ export async function apiRequest<T>(
     : await response.text();
 
   if (!response.ok) {
-    const detail =
-      typeof payload === 'object' && payload !== null && 'detail' in payload
-        ? String((payload as { detail: unknown }).detail)
-        : typeof payload === 'string' && payload
-          ? payload
-          : `HTTP ${response.status}`;
-    throw new SenseiApiError(response.status, detail);
+    throw new SenseiApiError(response.status, extractApiErrorDetail(payload, response.status));
   }
 
   return payload as T;
@@ -211,13 +255,7 @@ export function uploadMultipartWithProgress<T>(
         return;
       }
 
-      const detail =
-        typeof parsed === 'object' && parsed !== null && 'detail' in parsed
-          ? String((parsed as { detail: unknown }).detail)
-          : typeof parsed === 'string' && parsed.trim()
-            ? parsed.trim()
-            : `HTTP ${xhr.status}`;
-      reject(new SenseiApiError(xhr.status, detail));
+      reject(new SenseiApiError(xhr.status, extractApiErrorDetail(parsed, xhr.status)));
     };
 
     xhr.onerror = () => {
@@ -498,8 +536,8 @@ export const apiClient = {
       let detail = `HTTP ${response.status}`;
       try {
         const text = await response.text();
-        const parsed = JSON.parse(text) as { detail?: unknown };
-        if (parsed.detail) detail = String(parsed.detail);
+        const parsed = JSON.parse(text) as unknown;
+        detail = extractApiErrorDetail(parsed, response.status);
       } catch {
         // Keep HTTP status fallback
       }
