@@ -79,7 +79,7 @@ import {
 import { EpisodeTranscriptCache, type SessionStorageLike } from '../src/lib/line-cache';
 import { BackgroundNativeUpdater, type PopupUpdateUiState } from '../src/lib/native-updater';
 import { UnconfiguredServerHintTracker } from '../src/lib/server-hint';
-import { getSettings, isServerUrlConfigured, saveSettings } from '../src/lib/settings';
+import { getSettings, isServerUrlConfigured, saveSettings, updateSettings } from '../src/lib/settings';
 import { normalizePageUrlPattern } from '../src/lib/url-mapping';
 
 interface TabOverride {
@@ -350,17 +350,16 @@ export default defineBackground(() => {
       }
     }
 
-    const latest = await getSettings();
-    const patch: Partial<typeof latest> = {};
-    if (pattern) {
-      patch.urlMappings = { ...latest.urlMappings, [pattern]: episodeId };
-    }
-    if (prefixPattern && animeId !== null) {
-      patch.animeMappings = { ...latest.animeMappings, [prefixPattern]: animeId };
-    }
-    if (patch.urlMappings || patch.animeMappings) {
-      await saveSettings(patch);
-    }
+    await updateSettings((latest) => {
+      const patch: Partial<typeof latest> = {};
+      if (pattern) {
+        patch.urlMappings = { ...latest.urlMappings, [pattern]: episodeId };
+      }
+      if (prefixPattern && animeId !== null) {
+        patch.animeMappings = { ...latest.animeMappings, [prefixPattern]: animeId };
+      }
+      return patch;
+    });
   }
 
   async function runAutoAttachForTab(
