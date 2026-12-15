@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, lazy, type ReactNode, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { IslandStage } from './components/IslandStage';
@@ -30,6 +30,92 @@ const SettingsPage = lazy(routeLoaders.settings);
 
 function RouteLoadingFallback() {
   return <div className="card p-6 text-sm text-muted">Loading page…</div>;
+}
+
+const CHUNK_RELOAD_STORAGE_KEY = 'sensei_chunk_reload_path';
+
+export function isChunkLoadError(error: unknown): boolean {
+  const name =
+    typeof error === 'object' && error !== null && 'name' in error
+      ? String((error as { name: unknown }).name)
+      : '';
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    name === 'ChunkLoadError' ||
+    /failed to fetch dynamically imported module|importing a module script failed|error loading dynamically imported module|loading chunk/i.test(
+      msg,
+    )
+  );
+}
+
+/**
+ * Triggers a single automatic reload when a stale post-deploy lazy chunk fails to load,
+ * guarded by sessionStorage so a persistent failure renders the error fallback instead of looping.
+ */
+export function tryReloadOnceForChunkError(
+  error: unknown,
+  pathname = typeof window !== 'undefined' ? window.location.pathname : '/',
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null =
+    typeof window !== 'undefined' ? window.sessionStorage : null,
+  reload: () => void = () => {
+    if (typeof window !== 'undefined') window.location.reload();
+  },
+): boolean {
+  if (!isChunkLoadError(error)) {
+    return false;
+  }
+  try {
+    if (storage?.getItem(CHUNK_RELOAD_STORAGE_KEY) === pathname) {
+      return false;
+    }
+    storage?.setItem(CHUNK_RELOAD_STORAGE_KEY, pathname);
+  } catch {
+    return false;
+  }
+  reload();
+  return true;
+}
+
+class RouteErrorBoundary extends Component<
+  { resetKey: string; children: ReactNode },
+  { error: Error | null }
+> {
+  override state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  override componentDidCatch(error: Error, _info: ErrorInfo): void {
+    tryReloadOnceForChunkError(error, this.props.resetKey);
+  }
+
+  override componentDidUpdate(prevProps: { resetKey: string }): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error !== null) {
+      this.setState({ error: null });
+    }
+  }
+
+  override render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <div className="card p-6 space-y-3 max-w-lg">
+          <h2 className="text-base font-bold text-ink">Page failed to load</h2>
+          <p className="text-sm text-muted">
+            {this.state.error.message || 'An unexpected error occurred loading this route.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn-primary px-4 py-1.5 text-sm"
+          >
+            Reload page
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 const queryClient = new QueryClient();
@@ -111,20 +197,22 @@ function Shell() {
         </nav>
       </header>
       <main className="page" data-layout={route.layout} data-page={route.page}>
-        <Suspense fallback={<RouteLoadingFallback />}>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/library" element={<LibraryPage />} />
-            <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
-            <Route path="/episodes/:id/watch" element={<PlayerPage />} />
-            <Route path="/player" element={<PlayerPage />} />
-            <Route path="/review" element={<ReviewPage />} />
-            <Route path="/words" element={<WordsPage />} />
-            <Route path="/kana" element={<KanaPage />} />
-            <Route path="/stats" element={<StatsPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-          </Routes>
-        </Suspense>
+        <RouteErrorBoundary resetKey={pathname}>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/library" element={<LibraryPage />} />
+              <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
+              <Route path="/episodes/:id/watch" element={<PlayerPage />} />
+              <Route path="/player" element={<PlayerPage />} />
+              <Route path="/review" element={<ReviewPage />} />
+              <Route path="/words" element={<WordsPage />} />
+              <Route path="/kana" element={<KanaPage />} />
+              <Route path="/stats" element={<StatsPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+            </Routes>
+          </Suspense>
+        </RouteErrorBoundary>
       </main>
       {route.layout !== 'wide' && <Sundial />}
     </>
