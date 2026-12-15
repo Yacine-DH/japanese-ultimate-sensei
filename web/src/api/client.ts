@@ -384,7 +384,6 @@ export const apiClient = {
 
   getCard: (cardId: number) => apiRequest<ReviewCard>(`/cards/${cardId}`),
 
-
   uploadMedia: (params: {
     file: Blob;
     filename: string;

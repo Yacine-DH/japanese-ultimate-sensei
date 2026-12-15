@@ -411,7 +411,7 @@ export function ReviewPage() {
               </span>
               <span className="text-xs mt-1">
                 {currentCard.media.length > 0
-                  ? 'Scene screenshot unavailable for this card.'
+                  ? 'No screenshot for this card.'
                   : 'No scene screenshot attached to this card yet.'}
               </span>
             </div>
