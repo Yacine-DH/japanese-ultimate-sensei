@@ -1,19 +1,36 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { IslandStage } from './components/IslandStage';
 import { useIslandData } from './components/useIslandData';
 import { loadIslandSettings, routeFor, saveIslandSettings, timeOfDay } from './lib/island';
-import { EpisodeDetailPage } from './pages/EpisodeDetailPage';
 import { HomePage } from './pages/HomePage';
-import { KanaPage } from './pages/KanaPage';
-import { LibraryPage } from './pages/LibraryPage';
-import { PlayerPage } from './pages/PlayerPage';
-import { ReviewPage } from './pages/ReviewPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StatsPage } from './pages/StatsPage';
-import { WordsPage } from './pages/WordsPage';
 import { emitIsland } from './scene/bus';
+
+export const routeLoaders = {
+  library: () => import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })),
+  episodeDetail: () =>
+    import('./pages/EpisodeDetailPage').then((m) => ({ default: m.EpisodeDetailPage })),
+  player: () => import('./pages/PlayerPage').then((m) => ({ default: m.PlayerPage })),
+  review: () => import('./pages/ReviewPage').then((m) => ({ default: m.ReviewPage })),
+  words: () => import('./pages/WordsPage').then((m) => ({ default: m.WordsPage })),
+  kana: () => import('./pages/KanaPage').then((m) => ({ default: m.KanaPage })),
+  stats: () => import('./pages/StatsPage').then((m) => ({ default: m.StatsPage })),
+  settings: () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+} as const;
+
+const LibraryPage = lazy(routeLoaders.library);
+const EpisodeDetailPage = lazy(routeLoaders.episodeDetail);
+const PlayerPage = lazy(routeLoaders.player);
+const ReviewPage = lazy(routeLoaders.review);
+const WordsPage = lazy(routeLoaders.words);
+const KanaPage = lazy(routeLoaders.kana);
+const StatsPage = lazy(routeLoaders.stats);
+const SettingsPage = lazy(routeLoaders.settings);
+
+function RouteLoadingFallback() {
+  return <div className="card p-6 text-sm text-muted">Loading page…</div>;
+}
 
 const queryClient = new QueryClient();
 
@@ -94,18 +111,20 @@ function Shell() {
         </nav>
       </header>
       <main className="page" data-layout={route.layout} data-page={route.page}>
-        <Routes>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/library" element={<LibraryPage />} />
-          <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
-          <Route path="/episodes/:id/watch" element={<PlayerPage />} />
-          <Route path="/player" element={<PlayerPage />} />
-          <Route path="/review" element={<ReviewPage />} />
-          <Route path="/words" element={<WordsPage />} />
-          <Route path="/kana" element={<KanaPage />} />
-          <Route path="/stats" element={<StatsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-        </Routes>
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/library" element={<LibraryPage />} />
+            <Route path="/episodes/:id" element={<EpisodeDetailPage />} />
+            <Route path="/episodes/:id/watch" element={<PlayerPage />} />
+            <Route path="/player" element={<PlayerPage />} />
+            <Route path="/review" element={<ReviewPage />} />
+            <Route path="/words" element={<WordsPage />} />
+            <Route path="/kana" element={<KanaPage />} />
+            <Route path="/stats" element={<StatsPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+          </Routes>
+        </Suspense>
       </main>
       {route.layout !== 'wide' && <Sundial />}
     </>
