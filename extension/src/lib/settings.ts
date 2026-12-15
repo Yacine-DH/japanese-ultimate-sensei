@@ -223,6 +223,8 @@ function getBrowserStorage(): SettingsStorageAreaLike | null {
 let memorySettings: ExtensionSettings = { ...DEFAULT_SETTINGS };
 let writeQueue: Promise<unknown> = Promise.resolve();
 
+// Serializes settings reads-modify-writes within the current extension JS context
+// (background, popup, options, or content) to prevent lost concurrent bucket updates.
 function enqueueSettingsOp<T>(op: () => Promise<T>): Promise<T> {
   const run = writeQueue.then(op, op);
   writeQueue = run.then(
@@ -308,7 +310,11 @@ export async function getSettings(
     return enqueueSettingsOp(async () => {
       const latest = await readFromStorageArea(storage);
       if (latest.needsMigration) {
-        await storage.set(latest.migrationPayload);
+        try {
+          await storage.set(latest.migrationPayload);
+        } catch {
+          // Best-effort migration: return migrated settings in memory and retry on next read.
+        }
       }
       return latest.settings;
     });
@@ -316,40 +322,76 @@ export async function getSettings(
   return read.settings;
 }
 
-export async function saveSettings(
+function applySettingsPatch(
+  current: ExtensionSettings,
   patch: Partial<ExtensionSettings>,
+): { next: ExtensionSettings; toWrite: Record<string, unknown> } {
+  const prefsTouched = Object.keys(patch).some(
+    (k) =>
+      !MAP_SETTING_KEYS.has(k as keyof ExtensionSettings) &&
+      patch[k as keyof ExtensionSettings] !== undefined,
+  );
+  const urlTouched = patch.urlMappings !== undefined;
+  const animeTouched = patch.animeMappings !== undefined;
+  const positionsTouched = patch.overlayPositions !== undefined;
+
+  const promotedUrl = urlTouched
+    ? promoteChangedEntries(current.urlMappings, patch.urlMappings!, (a, b) => a === b)
+    : current.urlMappings;
+  const promotedAnime = animeTouched
+    ? promoteChangedEntries(current.animeMappings, patch.animeMappings!, (a, b) => a === b)
+    : current.animeMappings;
+  const promotedPositions = positionsTouched
+    ? promoteChangedEntries(
+        current.overlayPositions,
+        patch.overlayPositions!,
+        (a, b) => a.x === b.x && a.y === b.y,
+      )
+    : current.overlayPositions;
+
+  const next = sanitizeSettings({
+    ...current,
+    ...patch,
+    urlMappings: promotedUrl,
+    animeMappings: promotedAnime,
+    overlayPositions: promotedPositions,
+  });
+
+  const toWrite: Record<string, unknown> = {};
+  if (prefsTouched) {
+    toWrite[SETTINGS_STORAGE_KEY] = extractPreferenceSettings(next);
+  }
+  if (urlTouched) {
+    toWrite[URL_MAPPINGS_STORAGE_KEY] = next.urlMappings;
+  }
+  if (animeTouched) {
+    toWrite[ANIME_MAPPINGS_STORAGE_KEY] = next.animeMappings;
+  }
+  if (positionsTouched) {
+    toWrite[OVERLAY_POSITIONS_STORAGE_KEY] = next.overlayPositions;
+  }
+
+  return { next, toWrite };
+}
+
+/**
+ * Atomically reads the latest settings inside the serialized write queue, computes a patch from
+ * that fresh snapshot, and writes only the touched storage bucket(s).
+ */
+export async function updateSettings(
+  updater: (current: ExtensionSettings) => Partial<ExtensionSettings>,
   storageOverride?: SettingsStorageAreaLike | null,
 ): Promise<ExtensionSettings> {
   const storage = storageOverride !== undefined ? storageOverride : getBrowserStorage();
   if (!storage) {
-    const promotedUrl =
-      patch.urlMappings !== undefined
-        ? promoteChangedEntries(memorySettings.urlMappings, patch.urlMappings, (a, b) => a === b)
-        : memorySettings.urlMappings;
-    const promotedAnime =
-      patch.animeMappings !== undefined
-        ? promoteChangedEntries(
-            memorySettings.animeMappings,
-            patch.animeMappings,
-            (a, b) => a === b,
-          )
-        : memorySettings.animeMappings;
-    const promotedPositions =
-      patch.overlayPositions !== undefined
-        ? promoteChangedEntries(
-            memorySettings.overlayPositions,
-            patch.overlayPositions,
-            (a, b) => a.x === b.x && a.y === b.y,
-          )
-        : memorySettings.overlayPositions;
-
-    memorySettings = sanitizeSettings({
+    const snapshot: ExtensionSettings = {
       ...memorySettings,
-      ...patch,
-      urlMappings: promotedUrl,
-      animeMappings: promotedAnime,
-      overlayPositions: promotedPositions,
-    });
+      urlMappings: { ...memorySettings.urlMappings },
+      animeMappings: { ...memorySettings.animeMappings },
+      overlayPositions: { ...memorySettings.overlayPositions },
+    };
+    const patch = updater(snapshot);
+    memorySettings = applySettingsPatch(snapshot, patch).next;
     return {
       ...memorySettings,
       urlMappings: { ...memorySettings.urlMappings },
@@ -360,60 +402,24 @@ export async function saveSettings(
 
   return enqueueSettingsOp(async () => {
     const currentRead = await readFromStorageArea(storage);
-    const current = currentRead.settings;
+    const patch = updater(currentRead.settings);
+    const { next, toWrite } = applySettingsPatch(currentRead.settings, patch);
 
-    const prefsTouched = Object.keys(patch).some(
-      (k) =>
-        !MAP_SETTING_KEYS.has(k as keyof ExtensionSettings) &&
-        patch[k as keyof ExtensionSettings] !== undefined,
-    );
-    const urlTouched = patch.urlMappings !== undefined;
-    const animeTouched = patch.animeMappings !== undefined;
-    const positionsTouched = patch.overlayPositions !== undefined;
+    const payload: Record<string, unknown> = currentRead.needsMigration
+      ? { ...currentRead.migrationPayload, ...toWrite }
+      : toWrite;
 
-    const promotedUrl = urlTouched
-      ? promoteChangedEntries(current.urlMappings, patch.urlMappings!, (a, b) => a === b)
-      : current.urlMappings;
-    const promotedAnime = animeTouched
-      ? promoteChangedEntries(current.animeMappings, patch.animeMappings!, (a, b) => a === b)
-      : current.animeMappings;
-    const promotedPositions = positionsTouched
-      ? promoteChangedEntries(
-          current.overlayPositions,
-          patch.overlayPositions!,
-          (a, b) => a.x === b.x && a.y === b.y,
-        )
-      : current.overlayPositions;
-
-    const next = sanitizeSettings({
-      ...current,
-      ...patch,
-      urlMappings: promotedUrl,
-      animeMappings: promotedAnime,
-      overlayPositions: promotedPositions,
-    });
-
-    const toWrite: Record<string, unknown> = currentRead.needsMigration
-      ? { ...currentRead.migrationPayload }
-      : {};
-
-    if (prefsTouched) {
-      toWrite[SETTINGS_STORAGE_KEY] = extractPreferenceSettings(next);
-    }
-    if (urlTouched) {
-      toWrite[URL_MAPPINGS_STORAGE_KEY] = next.urlMappings;
-    }
-    if (animeTouched) {
-      toWrite[ANIME_MAPPINGS_STORAGE_KEY] = next.animeMappings;
-    }
-    if (positionsTouched) {
-      toWrite[OVERLAY_POSITIONS_STORAGE_KEY] = next.overlayPositions;
-    }
-
-    if (Object.keys(toWrite).length > 0) {
-      await storage.set(toWrite);
+    if (Object.keys(payload).length > 0) {
+      await storage.set(payload);
     }
 
     return next;
   });
+}
+
+export async function saveSettings(
+  patch: Partial<ExtensionSettings>,
+  storageOverride?: SettingsStorageAreaLike | null,
+): Promise<ExtensionSettings> {
+  return updateSettings(() => patch, storageOverride);
 }

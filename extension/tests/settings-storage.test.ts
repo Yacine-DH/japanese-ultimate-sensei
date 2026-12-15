@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   ANIME_MAPPINGS_STORAGE_KEY,
   capRecordEntries,
@@ -11,6 +11,7 @@ import {
   saveSettings,
   SETTINGS_STORAGE_KEY,
   type SettingsStorageAreaLike,
+  updateSettings,
   URL_MAPPINGS_STORAGE_KEY,
 } from '../src/lib/settings';
 
@@ -163,6 +164,62 @@ describe('split settings storage & lossless migration', () => {
       [SETTINGS_STORAGE_KEY]: { newValue: {} },
     });
     expect(prefs).toEqual({ prefsChanged: true, positionsChanged: false });
-    expect(vi.fn()).toBeDefined();
+  });
+
+  it('merges concurrent updateSettings calls on the same mapping bucket without dropping keys', async () => {
+    const { storage, data } = createTrackedStorage();
+
+    await Promise.all([
+      updateSettings(
+        (cur) => ({ urlMappings: { ...cur.urlMappings, 'site.to/ep-1': 11 } }),
+        storage,
+      ),
+      updateSettings(
+        (cur) => ({ urlMappings: { ...cur.urlMappings, 'site.to/ep-2': 22 } }),
+        storage,
+      ),
+    ]);
+
+    const final = await getSettings(storage);
+    expect(final.urlMappings).toEqual({
+      'site.to/ep-1': 11,
+      'site.to/ep-2': 22,
+    });
+    expect(data[URL_MAPPINGS_STORAGE_KEY]).toEqual({
+      'site.to/ep-1': 11,
+      'site.to/ep-2': 22,
+    });
+  });
+
+  it('returns migrated settings if migration write fails and deduplicates concurrent migrations', async () => {
+    const legacy = {
+      [SETTINGS_STORAGE_KEY]: {
+        serverUrl: 'http://sensei:8000',
+        urlMappings: { 'site.to/legacy': 7 },
+      },
+    };
+    const failingStorage: SettingsStorageAreaLike = {
+      async get() {
+        return legacy;
+      },
+      async set() {
+        throw new Error('Quota exceeded');
+      },
+    };
+    const fallback = await getSettings(failingStorage);
+    expect(fallback.urlMappings).toEqual({ 'site.to/legacy': 7 });
+
+    // Concurrent legacy getSettings calls should issue only one migration write, and split keys win over legacy.
+    const { storage, setCalls } = createTrackedStorage({
+      [SETTINGS_STORAGE_KEY]: {
+        serverUrl: 'http://sensei:8000',
+        urlMappings: { 'site.to/legacy': 1 },
+      },
+      [URL_MAPPINGS_STORAGE_KEY]: { 'site.to/split-winner': 99 },
+    });
+    const [a, b] = await Promise.all([getSettings(storage), getSettings(storage)]);
+    expect(a.urlMappings).toEqual({ 'site.to/split-winner': 99 });
+    expect(b.urlMappings).toEqual({ 'site.to/split-winner': 99 });
+    expect(setCalls).toHaveLength(1);
   });
 });
