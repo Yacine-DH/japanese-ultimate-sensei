@@ -652,16 +652,10 @@ export async function executeApiCall<T = unknown>(
     const parsed = isJson ? await response.json() : await response.text();
 
     if (!response.ok) {
-      const detail =
-        typeof parsed === 'object' && parsed !== null && 'detail' in parsed
-          ? String((parsed as { detail: unknown }).detail)
-          : typeof parsed === 'string' && parsed
-            ? parsed
-            : `HTTP ${response.status}`;
       return {
         ok: false,
         status: response.status,
-        error: detail,
+        error: extractApiErrorDetail(parsed, response.status),
       };
     }
 
@@ -723,11 +717,11 @@ export async function executeSubtitleUpload(
     const parsed = isJson ? await response.json() : await response.text();
 
     if (!response.ok) {
-      const detail =
-        typeof parsed === 'object' && parsed !== null && 'detail' in parsed
-          ? String((parsed as { detail: unknown }).detail)
-          : `HTTP ${response.status}`;
-      return { ok: false, status: response.status, error: detail };
+      return {
+        ok: false,
+        status: response.status,
+        error: extractApiErrorDetail(parsed, response.status),
+      };
     }
     return { ok: true, status: response.status, data: parsed as EpisodeCreated };
   } catch (err) {
@@ -780,11 +774,11 @@ export async function executeMediaUpload(
     const parsed = isJson ? await response.json() : await response.text();
 
     if (!response.ok) {
-      const detail =
-        typeof parsed === 'object' && parsed !== null && 'detail' in parsed
-          ? String((parsed as { detail: unknown }).detail)
-          : `HTTP ${response.status}`;
-      return { ok: false, status: response.status, error: detail };
+      return {
+        ok: false,
+        status: response.status,
+        error: extractApiErrorDetail(parsed, response.status),
+      };
     }
     return { ok: true, status: response.status, data: parsed as MediaOut };
   } catch (err) {
@@ -796,28 +790,57 @@ export async function executeMediaUpload(
   }
 }
 
-function extractApiErrorDetail(parsed: unknown, status: number): string {
+// Keep in sync with web/src/api/client.ts extractApiErrorDetail.
+export function extractApiErrorDetail(parsed: unknown, status: number): string {
   if (typeof parsed === 'object' && parsed !== null && 'detail' in parsed) {
     const detail = (parsed as { detail: unknown }).detail;
-    if (typeof detail === 'string' && detail.trim()) {
-      return detail;
+    if (typeof detail === 'string') {
+      const trimmed = detail.trim();
+      if (trimmed) {
+        return trimmed;
+      }
     }
     if (Array.isArray(detail) && detail.length > 0) {
       const msgs = detail
-        .map((item) =>
-          typeof item === 'object' && item !== null && 'msg' in item
-            ? String((item as { msg: unknown }).msg)
-            : String(item),
-        )
+        .map((item) => {
+          if (typeof item === 'object' && item !== null) {
+            const obj = item as { msg?: unknown; loc?: unknown };
+            const msg = typeof obj.msg === 'string' && obj.msg.trim() ? obj.msg.trim() : '';
+            const locParts = Array.isArray(obj.loc)
+              ? obj.loc.filter(
+                  (p): p is string | number => typeof p === 'string' || typeof p === 'number',
+                )
+              : [];
+            const loc = (locParts[0] === 'body' ? locParts.slice(1) : locParts).join('.');
+            if (msg && loc) return `${loc}: ${msg}`;
+            if (msg) return msg;
+            try {
+              return JSON.stringify(item);
+            } catch {
+              return '';
+            }
+          }
+          return typeof item === 'string' ? item.trim() : String(item);
+        })
         .filter(Boolean);
       if (msgs.length > 0) {
         return msgs.join('; ');
       }
     }
-    return String(detail);
+    if (detail !== null && detail !== undefined) {
+      if (typeof detail === 'object') {
+        try {
+          return JSON.stringify(detail);
+        } catch {
+          return `HTTP ${status}`;
+        }
+      }
+      const str = String(detail).trim();
+      if (str) return str;
+    }
   }
   if (typeof parsed === 'string' && parsed.trim()) {
-    return parsed;
+    return parsed.trim();
   }
   return `HTTP ${status}`;
 }
