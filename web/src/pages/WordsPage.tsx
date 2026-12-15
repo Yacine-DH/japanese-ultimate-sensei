@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -9,6 +9,7 @@ import {
 } from '../api/client';
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
 import { pickEntrySenses } from '../lib/transcript';
+import { normalizeDebouncedSearch, useDebouncedValue } from '../lib/hooks';
 import { ImportWordsPanel } from '../components/ImportWordsPanel';
 import {
   computePagination,
@@ -35,12 +36,14 @@ function statusBadgeClass(status: WordStatus): string {
 
 export function WordsPage() {
   const queryClient = useQueryClient();
-  const initialSettings = loadWebSettings();
+  const initialSettings = useMemo(() => loadWebSettings(), []);
 
   const [statusFilter, setStatusFilter] = useState<WordStatus | ''>('');
   const [animeId, setAnimeId] = useState<number | null>(null);
   const [episodeId, setEpisodeId] = useState<number | null>(null);
   const [searchText, setSearchText] = useState('');
+  const debouncedSearch = useDebouncedValue(searchText);
+  const effectiveSearch = normalizeDebouncedSearch(searchText, debouncedSearch);
   const [sortMode, setSortMode] = useState<'' | 'frequency'>('');
   const [offset, setOffset] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
@@ -60,13 +63,13 @@ export function WordsPage() {
   const selectedAnime = animeOptions.find((a) => a.id === animeId) ?? null;
 
   const wordsQuery = useQuery({
-    queryKey: ['words', statusFilter, animeId, episodeId, searchText, sortMode, offset],
+    queryKey: ['words', statusFilter, animeId, episodeId, effectiveSearch, sortMode, offset],
     queryFn: () =>
       apiClient.listWords({
         status: statusFilter,
         animeId,
         episodeId,
-        q: searchText,
+        q: effectiveSearch,
         sort: sortMode,
         limit: PAGE_SIZE,
         offset,

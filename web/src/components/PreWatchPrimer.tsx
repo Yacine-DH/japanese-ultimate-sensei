@@ -105,7 +105,7 @@ export function PreWatchPrimer({
   onClose,
 }: PreWatchPrimerProps) {
   const queryClient = useQueryClient();
-  const settings = loadWebSettings();
+  const settings = useMemo(() => loadWebSettings(), []);
   const [baselinePct] = useState<number | null>(() =>
     understanding ? understanding.token_pct : null,
   );
@@ -129,22 +129,13 @@ export function PreWatchPrimer({
     refetchOnWindowFocus: false,
   });
 
-  // Soft lookup of existing cards so we can play the line's audio if a card with audio exists.
-  const dueCardsQuery = useQuery({
-    queryKey: ['prep-card-audio'],
-    queryFn: () => apiClient.getDueReviews(100),
-    retry: false,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-
   const items: MissedWord[] = useMemo(() => prepQuery.data ?? [], [prepQuery.data]);
   const words = useMemo(() => items.map((item) => item.word), [items]);
 
-  const audioIndex = useMemo(() => {
-    const combined: ReviewCard[] = [...(dueCardsQuery.data?.cards ?? []), ...extraCards];
-    return indexAudioUrlsByLineAndWord(combined, settings.serverUrl);
-  }, [dueCardsQuery.data?.cards, extraCards, settings.serverUrl]);
+  const audioIndex = useMemo(
+    () => indexAudioUrlsByLineAndWord(extraCards, settings.serverUrl),
+    [extraCards, settings.serverUrl],
+  );
 
   const statusMutation = useMutation({
     mutationFn: ({ wordId, status }: { wordId: number; status: WordStatus }) =>
