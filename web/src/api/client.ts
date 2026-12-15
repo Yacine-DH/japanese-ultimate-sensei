@@ -384,7 +384,6 @@ export const apiClient = {
 
   getCard: (cardId: number) => apiRequest<ReviewCard>(`/cards/${cardId}`),
 
-  deleteCard: (cardId: number) => apiRequest<void>(`/cards/${cardId}`, { method: 'DELETE' }),
 
   uploadMedia: (params: {
     file: Blob;

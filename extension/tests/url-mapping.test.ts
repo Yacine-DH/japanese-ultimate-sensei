@@ -5,7 +5,6 @@ import type { EpisodeOut } from '../src/api/client';
 import {
   buildMissedUrl,
   buildPrepUrl,
-  buildPrimingUrl,
   buildSettingsUrl,
   extractUrlEpisodeInfo,
   filterEpisodes,
@@ -100,12 +99,7 @@ describe('page URL → episode mapping and E-4 picker logic (#2, #20)', () => {
     expect(filterEpisodes(episodes, 'ep 2').map((e) => e.id)).toEqual([2]);
   });
 
-  it('builds the web prep, priming, and missed URLs and wires popup Prep button (#35, #134)', () => {
-    expect(buildPrimingUrl('http://homeserver:8000/', 42)).toBe(
-      'http://homeserver:8000/episodes/42?prime=1',
-    );
-    expect(buildPrimingUrl('', 42)).toBeNull();
-
+  it('builds the web prep and missed URLs and wires popup Prep button (#35, #134)', () => {
     expect(buildPrepUrl('http://homeserver:8000/', 42)).toBe(
       'http://homeserver:8000/episodes/42?prep=1',
     );

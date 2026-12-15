@@ -1044,10 +1044,6 @@ export const api = {
     return api.call<LineOut[]>(`/episodes/${episodeId}/lines`);
   },
 
-  getEpisodeUnderstanding(episodeId: number): Promise<ApiCallResponse<Understanding>> {
-    return api.call<Understanding>(`/episodes/${episodeId}/understanding`);
-  },
-
   getEpisodeMissedWords(
     episodeId: number,
     limit = 30,
@@ -1107,12 +1103,6 @@ export const api = {
     return api.call<BulkStatusOut>('/words/bulk-status', {
       method: 'POST',
       json: { word_ids: wordIds, status } satisfies BulkStatusIn,
-    });
-  },
-
-  reprocessEpisode(episodeId: number): Promise<ApiCallResponse<EpisodeCreated>> {
-    return api.call<EpisodeCreated>(`/episodes/${episodeId}/reprocess`, {
-      method: 'POST',
     });
   },
 
@@ -1230,15 +1220,6 @@ export const api = {
       method: 'POST',
       json: payload,
     });
-  },
-
-  getAnkiModel(): Promise<ApiCallResponse<AnkiModel>> {
-    return api.call<AnkiModel>('/anki/model');
-  },
-
-  getAnkiNote(cardId: number, deck = 'Sensei'): Promise<ApiCallResponse<AnkiNotePayload>> {
-    const params = new URLSearchParams({ deck });
-    return api.call<AnkiNotePayload>(`/cards/${cardId}/anki-note?${params.toString()}`);
   },
 
   async pushCardToAnki(cardId: number): Promise<AnkiPushCardResponse> {
