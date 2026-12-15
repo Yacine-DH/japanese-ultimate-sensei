@@ -122,8 +122,10 @@ export function PlayerPage() {
   const skipAutoPauseOnceRef = useRef(false);
   const slowReplayEndMsRef = useRef<{ endMs: number; originalRate: number } | null>(null);
   const offsetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingOffsetPatchRef = useRef<{ episodeId: number; patch: EpisodePatch } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heartbeatRef = useRef(new PlayerWatchAccumulator());
+  const prevRouteIdRef = useRef(routeEpisodeId);
 
   const showToast = useCallback((msg: string, ms = 2200) => {
     setToast(msg);
@@ -140,6 +142,7 @@ export function PlayerPage() {
   const activeEpisodeId = explicitDetached
     ? null
     : (selectedEpisodeId ?? (routeEpisodeId ? null : (episodesQuery.data?.[0]?.id ?? null)));
+  const activeEpisodeIdRef = useRef<number | null>(activeEpisodeId);
 
   const episodeQuery = useQuery({
     queryKey: ['episode', activeEpisodeId],
@@ -184,11 +187,29 @@ export function PlayerPage() {
   const lines = useMemo(() => linesQuery.data ?? [], [linesQuery.data]);
   const llmConfigured = Boolean(llmStatusQuery.data?.configured);
 
-  // Sync subOffsetMs and piecewise sync_points when episode loads or changes
-  useEffect(() => {
+  const flushPendingOffsetPatch = useCallback(() => {
     if (offsetTimerRef.current) {
       clearTimeout(offsetTimerRef.current);
       offsetTimerRef.current = null;
+    }
+    const pending = pendingOffsetPatchRef.current;
+    pendingOffsetPatchRef.current = null;
+    if (!pending) return;
+    void apiClient
+      .patchEpisode(pending.episodeId, pending.patch)
+      .then((updated) => {
+        queryClient.setQueryData(['episode', pending.episodeId], updated);
+      })
+      .catch(() => {});
+  }, [queryClient]);
+
+  // Sync subOffsetMs and piecewise sync_points when episode loads or changes
+  useEffect(() => {
+    if (
+      pendingOffsetPatchRef.current &&
+      pendingOffsetPatchRef.current.episodeId !== episodeQuery.data?.id
+    ) {
+      flushPendingOffsetPatch();
     }
     if (episodeQuery.data) {
       const base = episodeQuery.data.sub_offset_ms;
@@ -202,35 +223,43 @@ export function PlayerPage() {
       setSyncPoints([]);
       setActiveOffsetMs(0);
     }
-  }, [episodeQuery.data]);
+  }, [episodeQuery.data, flushPendingOffsetPatch]);
 
-  // Sync selectedEpisodeId when navigating between /episodes/:id/watch routes
+  // Sync selectedEpisodeId and clear stale per-episode UI state when route param changes
   useEffect(() => {
     const nextId = resolveRouteEpisodeSelection(routeEpisodeId);
-    if (nextId !== null) {
-      setSelectedEpisodeId(nextId);
-      setExplicitDetached(false);
+    if (prevRouteIdRef.current !== routeEpisodeId) {
+      prevRouteIdRef.current = routeEpisodeId;
+      flushPendingOffsetPatch();
+      setRevealedLineId(null);
+      setSubOffsetMs(0);
+      setSyncPoints([]);
+      setActiveOffsetMs(0);
       setActiveLines([]);
       prevActiveIdsRef.current = [];
       setPopupToken(null);
       setPopupLine(null);
       setExplainLine(null);
+      setExplicitDetached(false);
+      setSelectedEpisodeId(nextId);
+      return;
     }
-  }, [routeEpisodeId]);
+    if (nextId !== null) {
+      setSelectedEpisodeId(nextId);
+      setExplicitDetached(false);
+    }
+  }, [routeEpisodeId, flushPendingOffsetPatch]);
 
-  // Clear pending debounce / toast timers on unmount
+  // Flush pending debounced sync offset and clear toast timer on unmount
   useEffect(() => {
     return () => {
-      if (offsetTimerRef.current) {
-        clearTimeout(offsetTimerRef.current);
-        offsetTimerRef.current = null;
-      }
+      flushPendingOffsetPatch();
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
     };
-  }, []);
+  }, [flushPendingOffsetPatch]);
 
   // Revoke object URL cleanly on change or unmount
   useEffect(() => {
@@ -265,7 +294,15 @@ export function PlayerPage() {
   const persistOffset = useCallback(
     (epId: number, patch: EpisodePatch) => {
       if (offsetTimerRef.current) clearTimeout(offsetTimerRef.current);
+      pendingOffsetPatchRef.current = { episodeId: epId, patch };
       offsetTimerRef.current = setTimeout(() => {
+        offsetTimerRef.current = null;
+        if (
+          pendingOffsetPatchRef.current?.episodeId === epId &&
+          pendingOffsetPatchRef.current?.patch === patch
+        ) {
+          pendingOffsetPatchRef.current = null;
+        }
         void apiClient
           .patchEpisode(epId, patch)
           .then((updated) => {
@@ -434,6 +471,7 @@ export function PlayerPage() {
   const handleSaveCardWithCapture = useCallback(
     async (token: TokenOut, line: LineOut | null) => {
       if (token.word_id === null || capturing) return;
+      const capturedEpisodeId = activeEpisodeId;
       const video = videoRef.current;
       setCapturing(true);
       showToast(`Capturing scene for ${token.lemma}…`, 15_000);
@@ -443,7 +481,26 @@ export function PlayerPage() {
         const capturedKinds: string[] = [];
 
         if (video) {
-          const shot = await captureLocalVideoScreenshot(video);
+          const uploadPiece = async (
+            piece: { kind: MediaKind; blob: Blob; filename: string } | null,
+          ): Promise<{ id: number; kind: MediaKind } | null> => {
+            if (!piece) return null;
+            try {
+              const uploaded = await apiClient.uploadMedia({
+                file: piece.blob,
+                filename: piece.filename,
+                kind: piece.kind,
+              });
+              return { id: uploaded.id, kind: piece.kind };
+            } catch {
+              return null;
+            }
+          };
+
+          const screenshotUploadPromise = captureLocalVideoScreenshot(video).then((shot) =>
+            uploadPiece(shot ? { kind: 'screenshot', ...shot } : null),
+          );
+
           let recorded: {
             audio: { blob: Blob; filename: string } | null;
             clip: { blob: Blob; filename: string } | null;
@@ -461,25 +518,11 @@ export function PlayerPage() {
             });
           }
 
-          const pieces: Array<{ kind: MediaKind; blob: Blob; filename: string }> = [];
-          if (shot) pieces.push({ kind: 'screenshot', ...shot });
-          if (recorded.audio) pieces.push({ kind: 'audio', ...recorded.audio });
-          if (recorded.clip) pieces.push({ kind: 'clip', ...recorded.clip });
-
-          const uploadedPieces = await Promise.all(
-            pieces.map(async (piece) => {
-              try {
-                const uploaded = await apiClient.uploadMedia({
-                  file: piece.blob,
-                  filename: piece.filename,
-                  kind: piece.kind,
-                });
-                return { id: uploaded.id, kind: piece.kind };
-              } catch {
-                return null;
-              }
-            }),
-          );
+          const uploadedPieces = await Promise.all([
+            screenshotUploadPromise,
+            uploadPiece(recorded.audio ? { kind: 'audio', ...recorded.audio } : null),
+            uploadPiece(recorded.clip ? { kind: 'clip', ...recorded.clip } : null),
+          ]);
 
           for (const item of uploadedPieces) {
             if (item) {
@@ -489,17 +532,22 @@ export function PlayerPage() {
           }
         }
 
+        if (activeEpisodeIdRef.current !== capturedEpisodeId) {
+          showToast('Save cancelled (episode changed)', 2500);
+          return;
+        }
+
         const created = await apiClient.createCard({
           word_id: token.word_id,
           line_id: line?.id ?? null,
           media_ids: mediaIds,
         });
 
-        if (activeEpisodeId !== null) {
-          queryClient.setQueryData<LineOut[]>(['episode-lines', activeEpisodeId], (prev) =>
+        if (capturedEpisodeId !== null) {
+          queryClient.setQueryData<LineOut[]>(['episode-lines', capturedEpisodeId], (prev) =>
             prev ? updateWordStatusInTranscript(prev, token.word_id!, 'learning') : prev,
           );
-          void queryClient.invalidateQueries({ queryKey: ['understanding', activeEpisodeId] });
+          void queryClient.invalidateQueries({ queryKey: ['understanding', capturedEpisodeId] });
           void queryClient.invalidateQueries({ queryKey: ['reviews-due'] });
         }
         setActiveLines((prev) => updateWordStatusInTranscript(prev, token.word_id!, 'learning'));
@@ -635,23 +683,7 @@ export function PlayerPage() {
     }
   }, []);
 
-  const shortcutStateRef = useRef({
-    popupToken,
-    popupLine,
-    explainLine,
-    videoUrl,
-    linesLength: lines.length,
-    activeLines,
-    llmConfigured,
-    closeTokenPopup,
-    mutateWordStatus: statusMutation.mutate,
-    handleSaveCardWithCapture,
-    shiftOffset,
-    syncLineNow,
-    replayLine,
-    showToast,
-  });
-  shortcutStateRef.current = {
+  const shortcutState = {
     popupToken,
     popupLine,
     explainLine,
@@ -667,6 +699,11 @@ export function PlayerPage() {
     replayLine,
     showToast,
   };
+  const shortcutStateRef = useRef(shortcutState);
+  useEffect(() => {
+    activeEpisodeIdRef.current = activeEpisodeId;
+    shortcutStateRef.current = shortcutState;
+  });
 
   // Keyboard shortcuts (listener attached once; reads latest state via shortcutStateRef)
   useEffect(() => {

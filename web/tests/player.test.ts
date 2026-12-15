@@ -12,15 +12,16 @@ import {
   findReferenceLineForSync,
   formatOffsetLabel,
   isSupportedVideoFile,
+  loadPlayerCaptureClip,
   normalizePlayerSyncPoints,
   PLAYER_SCREENSHOT_MAX_WIDTH,
   PlayerWatchAccumulator,
   rankPlayerHighlightIndices,
-  recordLocalLineAudio,
   recordLocalLineMedia,
   resolvePlayerOffsetAt,
   resolvePlayerOffsetForLine,
   resolveRouteEpisodeSelection,
+  savePlayerCaptureClip,
   shouldAutoPauseAfterLine,
   waitForVideoSeek,
 } from '../src/lib/player';
@@ -176,11 +177,19 @@ describe('web built-in player helpers (W-6 / #32)', () => {
 
     expect(resolveRouteEpisodeSelection(12)).toBe(12);
     expect(resolveRouteEpisodeSelection(0)).toBeNull();
+    expect(resolveRouteEpisodeSelection(-1)).toBeNull();
+    expect(resolveRouteEpisodeSelection(1.5)).toBeNull();
     expect(resolveRouteEpisodeSelection(Number.NaN)).toBeNull();
     expect(resolveRouteEpisodeSelection(null)).toBeNull();
 
+    savePlayerCaptureClip(false);
+    expect(loadPlayerCaptureClip()).toBe(false);
+    savePlayerCaptureClip(true);
+    expect(loadPlayerCaptureClip()).toBe(true);
+
     const drawImage = vi.fn();
     let lastCanvas!: { width: number; height: number };
+    let forcePng = false;
     const origCreateElement = document.createElement.bind(document);
     const spyCreate = vi
       .spyOn(document, 'createElement')
@@ -191,7 +200,8 @@ describe('web built-in player helpers (W-6 / #32)', () => {
             height: 0,
             getContext: () => ({ drawImage }),
             toBlob: (cb: (b: Blob | null) => void, mime: string) => {
-              cb(new Blob([mime], { type: mime }));
+              const outMime = forcePng ? 'image/png' : mime;
+              cb(new Blob([outMime], { type: outMime }));
             },
           };
           lastCanvas = fakeCanvas;
@@ -208,6 +218,11 @@ describe('web built-in player helpers (W-6 / #32)', () => {
       expect(drawImage).toHaveBeenCalledWith(fakeVideo, 0, 0, 640, 360);
       expect(shot?.filename).toBe('screenshot.webp');
       expect(shot?.blob.type).toBe('image/webp');
+
+      forcePng = true;
+      const pngShot = await captureLocalVideoScreenshot(fakeVideo);
+      expect(pngShot?.filename).toBe('screenshot.png');
+      expect(pngShot?.blob.type).toBe('image/png');
     } finally {
       spyCreate.mockRestore();
     }
@@ -318,9 +333,9 @@ describe('web built-in player helpers (W-6 / #32)', () => {
       expect(listeners.get('ended')?.size ?? 0).toBe(0);
       expect(paused).toBe(true);
 
-      // Audio-only mode via recordLocalLineAudio creates only 1 recorder
+      // Audio-only mode via includeClip: false creates only 1 recorder
       recorders.length = 0;
-      const audioOnlyPromise = recordLocalLineAudio(fakeVideo, line, 0);
+      const audioOnlyPromise = recordLocalLineMedia(fakeVideo, line, 0, { includeClip: false });
       await vi.waitFor(() => {
         expect(currentTime).toBe(8.0);
       });
@@ -332,7 +347,40 @@ describe('web built-in player helpers (W-6 / #32)', () => {
       });
       recorders[0]!.stop();
       const audioOnly = await audioOnlyPromise;
-      expect(audioOnly?.filename).toBe('line-audio.webm');
+      expect(audioOnly.audio?.filename).toBe('line-audio.webm');
+      expect(audioOnly.clip).toBeNull();
+
+      // One recorder firing onerror then onstop must not double-decrement remaining and abort sibling clip
+      recorders.length = 0;
+      const errThenStopPromise = recordLocalLineMedia(fakeVideo, line, 0, { includeClip: true });
+      await vi.waitFor(() => {
+        expect(currentTime).toBe(8.0);
+      });
+      for (const fn of Array.from(listeners.get('seeked') ?? [])) {
+        fn(new Event('seeked'));
+      }
+      await vi.waitFor(() => {
+        expect(recorders).toHaveLength(2);
+      });
+      const [audioRec, clipRec] = recorders as unknown as [
+        FakeMediaRecorder & { stop: () => void; onerror: (() => void) | null },
+        FakeMediaRecorder & { stop: () => void },
+      ];
+      const audioStopSpy = vi.spyOn(audioRec, 'stop');
+      audioRec.onerror?.();
+      expect(audioStopSpy).toHaveBeenCalledTimes(1);
+
+      let settledEarly = false;
+      void errThenStopPromise.then(() => {
+        settledEarly = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settledEarly).toBe(false);
+
+      clipRec.stop();
+      const errResult = await errThenStopPromise;
+      expect(errResult.clip?.filename).toBe('line-clip.webm');
     } finally {
       globalThis.MediaRecorder = origMediaRecorder;
       globalThis.MediaStream = origMediaStream;

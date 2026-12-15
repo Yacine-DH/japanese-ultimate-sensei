@@ -9,12 +9,7 @@ export const PLAYER_SCREENSHOT_MAX_WIDTH = 640;
 export const PLAYER_CAPTURE_CLIP_KEY = 'sensei_player_capture_clip';
 
 export function resolveRouteEpisodeSelection(routeEpisodeId: number | null): number | null {
-  if (
-    routeEpisodeId !== null &&
-    Number.isFinite(routeEpisodeId) &&
-    Number.isInteger(routeEpisodeId) &&
-    routeEpisodeId > 0
-  ) {
+  if (routeEpisodeId !== null && Number.isInteger(routeEpisodeId) && routeEpisodeId > 0) {
     return routeEpisodeId;
   }
   return null;
@@ -666,64 +661,99 @@ export async function recordLocalLineMedia(
       }
     };
 
+    const stopTasks: Array<{ start: () => void; finishOnce: () => void; stop: () => void }> = [];
+
     const stopAll = () => {
       cleanupTimers();
-      for (const setup of [audioSetup, clipSetup]) {
-        if (setup && setup.recorder.state !== 'inactive') {
-          try {
-            setup.recorder.stop();
-          } catch {
-            markDone();
-          }
-        }
+      for (const task of stopTasks) {
+        task.stop();
       }
     };
 
-    if (audioSetup) {
-      const chunks: Blob[] = [];
-      const rec = audioSetup.recorder;
-      rec.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-      };
-      rec.onerror = () => markDone();
-      rec.onstop = () => {
-        if (chunks.length > 0) {
-          const finalMime = rec.mimeType || audioSetup.fallbackMime || 'audio/webm';
-          const ext = finalMime.includes('ogg') ? 'ogg' : 'webm';
-          audioResult = { blob: new Blob(chunks, { type: finalMime }), filename: `line-audio.${ext}` };
-        }
+    const wireRecorder = (
+      recorder: MediaRecorder,
+      chunks: Blob[],
+      onComplete: (recordedChunks: Blob[]) => void,
+    ): { start: () => void; stop: () => void; finishOnce: () => void } => {
+      let recorderDone = false;
+      // Guard every exit path (onerror followed by onstop, start throw, or stop throw)
+      // so one recorder can never decrement `remaining` twice while a sibling still records.
+      const finishOnce = () => {
+        if (recorderDone) return;
+        recorderDone = true;
         markDone();
       };
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onerror = () => {
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+            return;
+          } catch {
+            // Fall through to finishOnce if stop throws synchronously
+          }
+        }
+        finishOnce();
+      };
+      recorder.onstop = () => {
+        onComplete(chunks);
+        finishOnce();
+      };
+      return {
+        finishOnce,
+        stop: () => {
+          if (recorder.state !== 'inactive') {
+            try {
+              recorder.stop();
+            } catch {
+              finishOnce();
+            }
+          }
+        },
+        start: () => {
+          try {
+            recorder.start();
+          } catch {
+            finishOnce();
+          }
+        },
+      };
+    };
+
+    if (audioSetup) {
+      const task = wireRecorder(audioSetup.recorder, [], (chunks) => {
+        if (chunks.length > 0) {
+          const finalMime = audioSetup.recorder.mimeType || audioSetup.fallbackMime || 'audio/webm';
+          const ext = finalMime.includes('ogg') ? 'ogg' : 'webm';
+          audioResult = {
+            blob: new Blob(chunks, { type: finalMime }),
+            filename: `line-audio.${ext}`,
+          };
+        }
+      });
+      stopTasks.push(task);
     }
 
     if (clipSetup) {
-      const chunks: Blob[] = [];
-      const rec = clipSetup.recorder;
-      rec.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-      };
-      rec.onerror = () => markDone();
-      rec.onstop = () => {
+      const task = wireRecorder(clipSetup.recorder, [], (chunks) => {
         if (chunks.length > 0) {
-          const finalMime = rec.mimeType || clipSetup.fallbackMime || 'video/webm';
-          clipResult = { blob: new Blob(chunks, { type: finalMime }), filename: 'line-clip.webm' };
+          const finalMime = clipSetup.recorder.mimeType || clipSetup.fallbackMime || 'video/webm';
+          clipResult = {
+            blob: new Blob(chunks, { type: finalMime }),
+            filename: 'line-clip.webm',
+          };
         }
-        markDone();
-      };
+      });
+      stopTasks.push(task);
     }
 
     video.addEventListener('ended', stopAll, { once: true });
     stopTimer = setTimeout(stopAll, durationMs);
 
-    try {
-      audioSetup?.recorder.start();
-    } catch {
-      markDone();
-    }
-    try {
-      clipSetup?.recorder.start();
-    } catch {
-      markDone();
+    for (const task of stopTasks) {
+      task.start();
     }
     if (remaining <= 0) {
       finishAll();
@@ -731,16 +761,4 @@ export async function recordLocalLineMedia(
     }
     void video.play().catch(() => {});
   });
-}
-
-/**
- * Record the audio track of a subtitle line from a local `<video>` element.
- */
-export async function recordLocalLineAudio(
-  video: HTMLVideoElement,
-  line: Pick<LineOut, 'start_ms' | 'end_ms'>,
-  subOffsetMs = 0,
-): Promise<CapturedPlayerBlob | null> {
-  const res = await recordLocalLineMedia(video, line, subOffsetMs, { includeClip: false });
-  return res.audio;
 }
