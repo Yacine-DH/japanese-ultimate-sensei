@@ -93,19 +93,24 @@ describe('parallel scene media uploads', () => {
       encodeBlob: async () => 'AQ==',
     });
 
-    // Wait until all 3 uploads have been launched concurrently before resolving any.
+    // Wait until the 2-slot worker pool starts screenshot & audio in parallel while queuing clip.
+    await vi.waitFor(() => {
+      expect(uploadMedia).toHaveBeenCalledTimes(2);
+    });
+    expect(maxConcurrentUploads).toBe(2);
+
+    // Resolve audio (failure) first so the clip slot starts while screenshot is still pending.
+    resolvers.audio!({ ok: false, status: 500 });
     await vi.waitFor(() => {
       expect(uploadMedia).toHaveBeenCalledTimes(3);
     });
-    expect(maxConcurrentUploads).toBe(3);
+    expect(maxConcurrentUploads).toBe(2);
 
-    // Resolve out of order (clip first, audio failed, screenshot last).
     resolvers.clip!({
       ok: true,
       status: 201,
       data: { id: 30, kind: 'clip', mime: 'video/webm', url: '/media/30', bytes: 3, ready: false },
     });
-    resolvers.audio!({ ok: false, status: 500 });
     resolvers.screenshot!({
       ok: true,
       status: 201,
@@ -181,6 +186,23 @@ describe('FastAPI 422 error detail formatting', () => {
     expect(mediaRes.error).toBe('episode_number: Input should be a valid number; subtitle: Field required');
 
     expect(extractApiErrorDetail({ detail: { code: 'bad' } }, 422)).toBe('{"code":"bad"}');
+    expect(
+      extractApiErrorDetail(
+        {
+          detail: [
+            { loc: ['body', 'body'], msg: 'Too short' },
+            { loc: ['query', 'limit'], msg: 'Out of range' },
+          ],
+        },
+        422,
+      ),
+    ).toBe('body: Too short; query.limit: Out of range');
+    expect(extractApiErrorDetail({ detail: '  trimmed message  ' }, 400)).toBe('trimmed message');
+    expect(extractApiErrorDetail({ detail: ['first', 'second'] }, 422)).toBe('first; second');
+    expect(extractApiErrorDetail({ detail: 404 }, 422)).toBe('404');
+    expect(extractApiErrorDetail('<html>502 Bad Gateway</html>', 502)).toBe(
+      '<html>502 Bad Gateway</html>',
+    );
     expect(extractApiErrorDetail({}, 500)).toBe('HTTP 500');
   });
 });

@@ -437,6 +437,27 @@ export interface SceneSaveResult {
   thumbnailDataUrl: string | null;
 }
 
+export const MAX_CONCURRENT_MEDIA_UPLOADS = 2;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex++;
+        results[idx] = await worker(items[idx]!);
+      }
+    }),
+  );
+  return results;
+}
+
 /**
  * Orchestrates screenshot + line audio/clip capture, uploads each piece via `POST /media`
  * (behind `uploader.uploadMedia`), then calls `POST /cards` with the returned `media_ids`.
@@ -461,8 +482,12 @@ export async function saveWordWithSceneCapture(params: {
   if (recorded.audio) pieces.push(recorded.audio);
   if (recorded.clip) pieces.push(recorded.clip);
 
-  const uploadedPieces = await Promise.all(
-    pieces.map(async (piece) => {
+  // Cap concurrent uploads at 2 so screenshot+audio run in parallel without holding all 3 base64
+  // strings at once or saturating the home server alongside a clip upload.
+  const uploadedPieces = await mapWithConcurrency(
+    pieces,
+    MAX_CONCURRENT_MEDIA_UPLOADS,
+    async (piece) => {
       try {
         const contentBase64 = await encode(piece.blob);
         const res = await params.uploader.uploadMedia({
@@ -478,7 +503,7 @@ export async function saveWordWithSceneCapture(params: {
         // Never block card creation if an optional media upload fails
       }
       return null;
-    }),
+    },
   );
 
   const mediaIds: number[] = [];

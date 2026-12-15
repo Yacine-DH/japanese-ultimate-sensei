@@ -790,11 +790,15 @@ export async function executeMediaUpload(
   }
 }
 
+// Keep in sync with web/src/api/client.ts extractApiErrorDetail.
 export function extractApiErrorDetail(parsed: unknown, status: number): string {
   if (typeof parsed === 'object' && parsed !== null && 'detail' in parsed) {
     const detail = (parsed as { detail: unknown }).detail;
-    if (typeof detail === 'string' && detail.trim()) {
-      return detail;
+    if (typeof detail === 'string') {
+      const trimmed = detail.trim();
+      if (trimmed) {
+        return trimmed;
+      }
     }
     if (Array.isArray(detail) && detail.length > 0) {
       const msgs = detail
@@ -802,11 +806,12 @@ export function extractApiErrorDetail(parsed: unknown, status: number): string {
           if (typeof item === 'object' && item !== null) {
             const obj = item as { msg?: unknown; loc?: unknown };
             const msg = typeof obj.msg === 'string' && obj.msg.trim() ? obj.msg.trim() : '';
-            const loc = Array.isArray(obj.loc)
-              ? obj.loc
-                  .filter((p) => (typeof p === 'string' || typeof p === 'number') && p !== 'body')
-                  .join('.')
-              : '';
+            const locParts = Array.isArray(obj.loc)
+              ? obj.loc.filter(
+                  (p): p is string | number => typeof p === 'string' || typeof p === 'number',
+                )
+              : [];
+            const loc = (locParts[0] === 'body' ? locParts.slice(1) : locParts).join('.');
             if (msg && loc) return `${loc}: ${msg}`;
             if (msg) return msg;
             try {
@@ -815,7 +820,7 @@ export function extractApiErrorDetail(parsed: unknown, status: number): string {
               return '';
             }
           }
-          return typeof item === 'string' ? item : String(item);
+          return typeof item === 'string' ? item.trim() : String(item);
         })
         .filter(Boolean);
       if (msgs.length > 0) {
