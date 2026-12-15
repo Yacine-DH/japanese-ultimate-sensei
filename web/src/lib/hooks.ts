@@ -9,23 +9,38 @@ export function shouldApplyRequestResult(requestSeq: number, latestSeq: number):
   return requestSeq === latestSeq;
 }
 
-/**
- * Returns an empty string immediately when the user clears the search box so clearing feels
- * instant without waiting for the debounce timer.
- */
-export function normalizeDebouncedSearch(immediate: string, debounced: string): string {
-  return immediate.trim() === '' ? '' : debounced;
-}
-
-export function useDebouncedValue<T>(value: T, delayMs = DEFAULT_SEARCH_DEBOUNCE_MS): T {
+export function useDebouncedValue<T>(
+  value: T,
+  delayMs = DEFAULT_SEARCH_DEBOUNCE_MS,
+  options?: { resetImmediatelyWhen?: (val: T) => boolean },
+): T {
   const [debounced, setDebounced] = useState(value);
+  const resetImmediately = options?.resetImmediatelyWhen?.(value) ?? false;
 
   useEffect(() => {
+    if (resetImmediately) {
+      setDebounced(value);
+      return;
+    }
     const timer = setTimeout(() => {
       setDebounced(value);
     }, Math.max(0, delayMs));
     return () => clearTimeout(timer);
-  }, [value, delayMs]);
+  }, [value, delayMs, resetImmediately]);
 
-  return debounced;
+  return resetImmediately ? value : debounced;
+}
+
+/**
+ * Debounces non-empty search text while resetting synchronously to `''` when cleared, so
+ * clearing and quickly re-typing cannot leak the prior query.
+ */
+export function useDebouncedSearch(
+  searchText: string,
+  delayMs = DEFAULT_SEARCH_DEBOUNCE_MS,
+): string {
+  const normalized = searchText.trim() === '' ? '' : searchText;
+  return useDebouncedValue(normalized, delayMs, {
+    resetImmediatelyWhen: (val) => val === '',
+  });
 }

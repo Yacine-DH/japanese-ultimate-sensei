@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -9,7 +9,7 @@ import {
 } from '../api/client';
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
 import { pickEntrySenses } from '../lib/transcript';
-import { normalizeDebouncedSearch, useDebouncedValue } from '../lib/hooks';
+import { useDebouncedSearch } from '../lib/hooks';
 import { ImportWordsPanel } from '../components/ImportWordsPanel';
 import {
   computePagination,
@@ -42,8 +42,8 @@ export function WordsPage() {
   const [animeId, setAnimeId] = useState<number | null>(null);
   const [episodeId, setEpisodeId] = useState<number | null>(null);
   const [searchText, setSearchText] = useState('');
-  const debouncedSearch = useDebouncedValue(searchText);
-  const effectiveSearch = normalizeDebouncedSearch(searchText, debouncedSearch);
+  const effectiveSearch = useDebouncedSearch(searchText);
+  const prevEffectiveSearchRef = useRef(effectiveSearch);
   const [sortMode, setSortMode] = useState<'' | 'frequency'>('');
   const [offset, setOffset] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
@@ -153,6 +153,14 @@ export function WordsPage() {
   const pagination = computePagination(total, PAGE_SIZE, offset);
   const showOccurrences = animeId !== null || episodeId !== null;
 
+  useEffect(() => {
+    if (prevEffectiveSearchRef.current !== effectiveSearch) {
+      prevEffectiveSearchRef.current = effectiveSearch;
+      setOffset(0);
+      setSelectedIds(new Set());
+    }
+  }, [effectiveSearch]);
+
   function resetPageAndSelection() {
     setOffset(0);
     setSelectedIds(new Set());
@@ -244,7 +252,6 @@ export function WordsPage() {
             value={searchText}
             onChange={(e) => {
               setSearchText(e.target.value);
-              resetPageAndSelection();
             }}
             placeholder="Search lemma or reading..."
             className="field px-3 py-1.5 text-sm text-ink"

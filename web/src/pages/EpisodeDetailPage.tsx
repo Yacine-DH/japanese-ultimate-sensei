@@ -413,6 +413,29 @@ export function EpisodeDetailPage() {
     () => filterTranscriptLines(lines, search, onlyUnknown),
     [lines, search, onlyUnknown],
   );
+  const selectedIndicesByLineId = useMemo(() => {
+    const map = new Map<number, string>();
+    if (selectedToken === null) {
+      return map;
+    }
+    for (const line of filteredLines) {
+      const matched: number[] = [];
+      for (let idx = 0; idx < line.tokens.length; idx++) {
+        const token = line.tokens[idx]!;
+        if (
+          (token.word_id !== null && token.word_id === selectedToken.word_id) ||
+          (token.lemma === selectedToken.lemma &&
+            token.lemma_reading === selectedToken.lemma_reading)
+        ) {
+          matched.push(idx);
+        }
+      }
+      if (matched.length > 0) {
+        map.set(line.id, matched.join(','));
+      }
+    }
+    return map;
+  }, [filteredLines, selectedToken]);
   const ep = episodeQuery.data;
   const understanding = understandingQuery.data;
   const segments = understanding ? computeBarSegments(understanding) : null;
@@ -731,43 +754,23 @@ export function EpisodeDetailPage() {
               No transcript lines match the current filter.
             </div>
           ) : (
-            filteredLines.map((line) => {
-              let selectedIndicesKey = '';
-              if (selectedToken !== null) {
-                const matched: number[] = [];
-                for (let idx = 0; idx < line.tokens.length; idx++) {
-                  const token = line.tokens[idx]!;
-                  if (
-                    (token.word_id !== null && token.word_id === selectedToken.word_id) ||
-                    (token.lemma === selectedToken.lemma &&
-                      token.lemma_reading === selectedToken.lemma_reading)
-                  ) {
-                    matched.push(idx);
-                  }
-                }
-                if (matched.length > 0) {
-                  selectedIndicesKey = matched.join(',');
-                }
-              }
-
-              return (
-                <TranscriptLineRow
-                  key={line.id}
-                  line={line}
-                  glossLang={glossLang}
-                  llmLang={llmLang}
-                  showRomaji={showRomaji}
-                  translationExpanded={isLineTranslationExpanded(line.id)}
-                  isExplainedRow={explainedLine?.id === line.id && inspectorTab === 'explain'}
-                  llmConfigured={llmConfigured}
-                  llmUnconfigured={llmUnconfigured}
-                  selectedIndicesKey={selectedIndicesKey}
-                  onSelectToken={handleSelectToken}
-                  onToggleTranslation={toggleLineTranslation}
-                  onRequestExplain={requestExplainLine}
-                />
-              );
-            })
+            filteredLines.map((line) => (
+              <TranscriptLineRow
+                key={line.id}
+                line={line}
+                glossLang={glossLang}
+                llmLang={llmLang}
+                showRomaji={showRomaji}
+                translationExpanded={isLineTranslationExpanded(line.id)}
+                isExplainedRow={explainedLine?.id === line.id && inspectorTab === 'explain'}
+                llmConfigured={llmConfigured}
+                llmUnconfigured={llmUnconfigured}
+                selectedIndicesKey={selectedIndicesByLineId.get(line.id) ?? ''}
+                onSelectToken={handleSelectToken}
+                onToggleTranslation={toggleLineTranslation}
+                onRequestExplain={requestExplainLine}
+              />
+            ))
           )}
         </div>
 
