@@ -1,10 +1,11 @@
-import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   apiClient,
   type EpisodePatch,
   type LineOut,
+  type MediaKind,
   type SyncPoint,
   type TokenOut,
   type WordStatus,
@@ -23,14 +24,17 @@ import {
   formatOffsetLabel,
   isEditableElement,
   isSupportedVideoFile,
+  loadPlayerCaptureClip,
   normalizePlayerSyncPoints,
   PLAYER_OFFSET_STEP_MS,
   PLAYER_SLOW_REPLAY_RATE,
   PlayerWatchAccumulator,
   rankPlayerHighlightIndices,
-  recordLocalLineAudio,
+  recordLocalLineMedia,
   resolvePlayerOffsetAt,
   resolvePlayerOffsetForLine,
+  resolveRouteEpisodeSelection,
+  savePlayerCaptureClip,
   shouldAutoPauseAfterLine,
 } from '../lib/player';
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
@@ -45,14 +49,43 @@ import {
 
 type TranslationMode = 'off' | 'en' | 'de';
 
+const PlayerTranscriptRow = memo(function PlayerTranscriptRow({
+  line,
+  isActive,
+  lineOffsetMs,
+  onSeek,
+}: {
+  line: LineOut;
+  isActive: boolean;
+  lineOffsetMs: number;
+  onSeek: (line: LineOut, offsetMs: number) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSeek(line, lineOffsetMs)}
+      className={`w-full text-left rounded-lg px-2.5 py-2 text-xs transition cursor-pointer ${
+        isActive
+          ? 'bg-sun/40 border border-torii/70 text-torii-ink'
+          : 'bg-field border border-transparent hover:bg-chip text-ink-2'
+      }`}
+    >
+      <div className="font-mono text-[10px] text-faint">
+        {formatTimestampMs(Math.max(0, line.start_ms + lineOffsetMs))}
+      </div>
+      <div className="mt-0.5 leading-snug">{line.text}</div>
+    </button>
+  );
+});
+
 export function PlayerPage() {
   const { id } = useParams<{ id?: string }>();
   const routeEpisodeId = id ? Number(id) : null;
   const queryClient = useQueryClient();
   const initialSettings = useMemo(() => loadWebSettings(), []);
 
-  const [selectedEpisodeId, setSelectedEpisodeId] = useState<number | null>(
-    routeEpisodeId && Number.isFinite(routeEpisodeId) ? routeEpisodeId : null,
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState<number | null>(() =>
+    resolveRouteEpisodeSelection(routeEpisodeId),
   );
   const [explicitDetached, setExplicitDetached] = useState(false);
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -72,6 +105,7 @@ export function PlayerPage() {
   const [revealedLineId, setRevealedLineId] = useState<number | null>(null);
   const [pauseOnHover, setPauseOnHover] = useState(true);
   const [autoPause, setAutoPause] = useState(false);
+  const [captureClip, setCaptureClip] = useState<boolean>(() => loadPlayerCaptureClip());
   const [showTranscript, setShowTranscript] = useState(true);
   const [showMissed, setShowMissed] = useState(false);
 
@@ -169,6 +203,34 @@ export function PlayerPage() {
       setActiveOffsetMs(0);
     }
   }, [episodeQuery.data]);
+
+  // Sync selectedEpisodeId when navigating between /episodes/:id/watch routes
+  useEffect(() => {
+    const nextId = resolveRouteEpisodeSelection(routeEpisodeId);
+    if (nextId !== null) {
+      setSelectedEpisodeId(nextId);
+      setExplicitDetached(false);
+      setActiveLines([]);
+      prevActiveIdsRef.current = [];
+      setPopupToken(null);
+      setPopupLine(null);
+      setExplainLine(null);
+    }
+  }, [routeEpisodeId]);
+
+  // Clear pending debounce / toast timers on unmount
+  useEffect(() => {
+    return () => {
+      if (offsetTimerRef.current) {
+        clearTimeout(offsetTimerRef.current);
+        offsetTimerRef.current = null;
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Revoke object URL cleanly on change or unmount
   useEffect(() => {
@@ -382,19 +444,11 @@ export function PlayerPage() {
 
         if (video) {
           const shot = await captureLocalVideoScreenshot(video);
-          if (shot) {
-            try {
-              const uploaded = await apiClient.uploadMedia({
-                file: shot.blob,
-                filename: shot.filename,
-                kind: 'screenshot',
-              });
-              mediaIds.push(uploaded.id);
-              capturedKinds.push('screenshot');
-            } catch {
-              // Screenshot optional if ffmpeg unavailable
-            }
-          }
+          let recorded: {
+            audio: { blob: Blob; filename: string } | null;
+            clip: { blob: Blob; filename: string } | null;
+          } = { audio: null, clip: null };
+
           if (line) {
             skipAutoPauseOnceRef.current = true;
             const effectiveOffsetMs = resolvePlayerOffsetAt(
@@ -402,19 +456,35 @@ export function PlayerPage() {
               subOffsetMs,
               syncPoints,
             );
-            const audio = await recordLocalLineAudio(video, line, effectiveOffsetMs);
-            if (audio) {
+            recorded = await recordLocalLineMedia(video, line, effectiveOffsetMs, {
+              includeClip: captureClip,
+            });
+          }
+
+          const pieces: Array<{ kind: MediaKind; blob: Blob; filename: string }> = [];
+          if (shot) pieces.push({ kind: 'screenshot', ...shot });
+          if (recorded.audio) pieces.push({ kind: 'audio', ...recorded.audio });
+          if (recorded.clip) pieces.push({ kind: 'clip', ...recorded.clip });
+
+          const uploadedPieces = await Promise.all(
+            pieces.map(async (piece) => {
               try {
                 const uploaded = await apiClient.uploadMedia({
-                  file: audio.blob,
-                  filename: audio.filename,
-                  kind: 'audio',
+                  file: piece.blob,
+                  filename: piece.filename,
+                  kind: piece.kind,
                 });
-                mediaIds.push(uploaded.id);
-                capturedKinds.push('audio');
+                return { id: uploaded.id, kind: piece.kind };
               } catch {
-                // Audio optional
+                return null;
               }
+            }),
+          );
+
+          for (const item of uploadedPieces) {
+            if (item) {
+              mediaIds.push(item.id);
+              capturedKinds.push(item.kind);
             }
           }
         }
@@ -448,7 +518,7 @@ export function PlayerPage() {
         setCapturing(false);
       }
     },
-    [capturing, subOffsetMs, syncPoints, activeEpisodeId, queryClient, showToast],
+    [capturing, captureClip, subOffsetMs, syncPoints, activeEpisodeId, queryClient, showToast],
   );
 
   const openTokenPopup = useCallback(
@@ -565,71 +635,105 @@ export function PlayerPage() {
     }
   }, []);
 
-  // Keyboard shortcuts
+  const shortcutStateRef = useRef({
+    popupToken,
+    popupLine,
+    explainLine,
+    videoUrl,
+    linesLength: lines.length,
+    activeLines,
+    llmConfigured,
+    closeTokenPopup,
+    mutateWordStatus: statusMutation.mutate,
+    handleSaveCardWithCapture,
+    shiftOffset,
+    syncLineNow,
+    replayLine,
+    showToast,
+  });
+  shortcutStateRef.current = {
+    popupToken,
+    popupLine,
+    explainLine,
+    videoUrl,
+    linesLength: lines.length,
+    activeLines,
+    llmConfigured,
+    closeTokenPopup,
+    mutateWordStatus: statusMutation.mutate,
+    handleSaveCardWithCapture,
+    shiftOffset,
+    syncLineNow,
+    replayLine,
+    showToast,
+  };
+
+  // Keyboard shortcuts (listener attached once; reads latest state via shortcutStateRef)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || isEditableElement(e.target)) return;
+      const cur = shortcutStateRef.current;
 
       if (e.code === 'Escape') {
-        if (popupToken) {
+        if (cur.popupToken) {
           e.preventDefault();
-          closeTokenPopup();
+          cur.closeTokenPopup();
           return;
         }
-        if (explainLine) {
+        if (cur.explainLine) {
           e.preventDefault();
           setExplainLine(null);
           return;
         }
       }
 
-      if (popupToken && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (e.code === 'KeyK' && popupToken.word_id !== null) {
+      if (cur.popupToken && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === 'KeyK' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          statusMutation.mutate({ wordId: popupToken.word_id, status: 'known' });
+          cur.mutateWordStatus({ wordId: cur.popupToken.word_id, status: 'known' });
           return;
         }
-        if (e.code === 'KeyI' && popupToken.word_id !== null) {
+        if (e.code === 'KeyI' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          statusMutation.mutate({ wordId: popupToken.word_id, status: 'ignored' });
+          cur.mutateWordStatus({ wordId: cur.popupToken.word_id, status: 'ignored' });
           return;
         }
-        if (e.code === 'KeyS' && popupToken.word_id !== null) {
+        if (e.code === 'KeyS' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          void handleSaveCardWithCapture(popupToken, popupLine);
+          void cur.handleSaveCardWithCapture(cur.popupToken, cur.popupLine);
           return;
         }
       }
 
-      if (!videoUrl || lines.length === 0) return;
+      if (!cur.videoUrl || cur.linesLength === 0) return;
 
       if (e.code === 'BracketLeft' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        shiftOffset(-PLAYER_OFFSET_STEP_MS);
+        cur.shiftOffset(-PLAYER_OFFSET_STEP_MS);
       } else if (e.code === 'BracketRight' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        shiftOffset(PLAYER_OFFSET_STEP_MS);
+        cur.shiftOffset(PLAYER_OFFSET_STEP_MS);
       } else if (e.code === 'Backslash' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        syncLineNow();
+        cur.syncLineNow();
       } else if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        replayLine(e.shiftKey);
+        cur.replayLine(e.shiftKey);
       } else if (e.code === 'KeyP' && e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setAutoPause((prev) => {
-          showToast(`Study auto-pause: ${!prev ? 'ON' : 'OFF'}`);
+          cur.showToast(`Study auto-pause: ${!prev ? 'ON' : 'OFF'}`);
           return !prev;
         });
       } else if (e.code === 'KeyT' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const line = activeLines[activeLines.length - 1];
+        const line = cur.activeLines[cur.activeLines.length - 1];
         if (line) {
           e.preventDefault();
           setRevealedLineId((prev) => (prev === line.id ? null : line.id));
         }
       } else if (e.code === 'KeyE' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const line = activeLines[activeLines.length - 1];
-        if (line && llmConfigured) {
+        const line = cur.activeLines[cur.activeLines.length - 1];
+        if (line && cur.llmConfigured) {
           e.preventDefault();
           videoRef.current?.pause();
           setExplainLine(line);
@@ -639,22 +743,7 @@ export function PlayerPage() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    popupToken,
-    popupLine,
-    explainLine,
-    videoUrl,
-    lines.length,
-    activeLines,
-    llmConfigured,
-    closeTokenPopup,
-    statusMutation,
-    handleSaveCardWithCapture,
-    shiftOffset,
-    syncLineNow,
-    replayLine,
-    showToast,
-  ]);
+  }, []);
 
   function loadLocalVideoFile(file: File | null): void {
     if (!file) return;
@@ -683,6 +772,12 @@ export function PlayerPage() {
   const topEntry = lookupQuery.data?.entries[0] ?? null;
   const pickedSenses = topEntry ? pickEntrySenses(topEntry, glossLang) : null;
   const activeIdSet = useMemo(() => new Set(activeLines.map((l) => l.id)), [activeLines]);
+  const handleSeekLine = useCallback((line: LineOut, offsetMs: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    skipAutoPauseOnceRef.current = true;
+    video.currentTime = computePlayerSeekSeconds(line, offsetMs);
+  }, []);
 
   return (
     <div className="space-y-5">
@@ -1093,6 +1188,21 @@ export function PlayerPage() {
                 />
                 Romaji
               </label>
+              <label
+                className="flex items-center gap-1 text-ink-2 cursor-pointer"
+                title="Also record a short silent video clip when saving cards"
+              >
+                <input
+                  type="checkbox"
+                  checked={captureClip}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setCaptureClip(next);
+                    savePlayerCaptureClip(next);
+                  }}
+                />
+                Clip
+              </label>
               <select
                 aria-label="Dictionary gloss language"
                 value={glossLang}
@@ -1198,32 +1308,15 @@ export function PlayerPage() {
               <span className="text-faint">Click line to seek</span>
             </div>
             <div className="overflow-y-auto space-y-1 flex-1 pr-1">
-              {lines.map((line) => {
-                const isActive = activeIdSet.has(line.id);
-                const lineOffsetMs = resolvePlayerOffsetForLine(line, subOffsetMs, syncPoints);
-                return (
-                  <button
-                    key={line.id}
-                    type="button"
-                    onClick={() => {
-                      const video = videoRef.current;
-                      if (!video) return;
-                      skipAutoPauseOnceRef.current = true;
-                      video.currentTime = computePlayerSeekSeconds(line, lineOffsetMs);
-                    }}
-                    className={`w-full text-left rounded-lg px-2.5 py-2 text-xs transition cursor-pointer ${
-                      isActive
-                        ? 'bg-sun/40 border border-torii/70 text-torii-ink'
-                        : 'bg-field border border-transparent hover:bg-chip text-ink-2'
-                    }`}
-                  >
-                    <div className="font-mono text-[10px] text-faint">
-                      {formatTimestampMs(Math.max(0, line.start_ms + lineOffsetMs))}
-                    </div>
-                    <div className="mt-0.5 leading-snug">{line.text}</div>
-                  </button>
-                );
-              })}
+              {lines.map((line) => (
+                <PlayerTranscriptRow
+                  key={line.id}
+                  line={line}
+                  isActive={activeIdSet.has(line.id)}
+                  lineOffsetMs={resolvePlayerOffsetForLine(line, subOffsetMs, syncPoints)}
+                  onSeek={handleSeekLine}
+                />
+              ))}
             </div>
           </aside>
         )}
