@@ -47,6 +47,7 @@ describe('BackgroundTabStateStore', () => {
       createdAt: 1000,
     });
     store1.setManualSearchTab(7, 1000);
+    store1.setAttemptedAutoAttach(7, 'site.to/watch/ep-1');
     await store1.flush();
 
     // Simulate MV3 service worker termination and fresh boot reading the same storage.session.
@@ -59,6 +60,7 @@ describe('BackgroundTabStateStore', () => {
       enabled: false,
     });
     expect(store2.getLastTabPattern(7)).toBe('site.to/watch/ep-1');
+    expect(store2.getAttemptedAutoAttach(7)).toBe('site.to/watch/ep-1');
     expect(store2.getTabTitleWatch(7)).toEqual({
       pattern: 'site.to/watch/ep-1',
       lastTitle: 'Episode 1',
@@ -71,7 +73,7 @@ describe('BackgroundTabStateStore', () => {
     expect(store2.consumeManualSearchTab(7, 5000)).toBe(false);
   });
 
-  it('prunes expired notices & manual flags on hydration and clears all state on clearTab', async () => {
+  it('prunes expired notices & manual flags and clears all six maps on clearTab without short-circuiting', async () => {
     const storage = createFakeSessionStorage();
     const store1 = new BackgroundTabStateStore(storage, {
       noticeTtlMs: 30_000,
@@ -79,12 +81,21 @@ describe('BackgroundTabStateStore', () => {
     });
     await store1.ensureHydrated(1000);
     store1.setTabOverride(9, { pattern: 'site.to/a', episodeId: 10, enabled: true });
+    store1.setLastTabPattern(9, 'site.to/a');
+    store1.setTabTitleWatch(9, {
+      pattern: 'site.to/a',
+      lastTitle: 'Ep 1',
+      staleTitleFromPrevPattern: null,
+      urlChangedAtMs: 1000,
+      gaveUpOnStaleTitle: false,
+    });
     store1.setPendingNotice(9, {
       pattern: 'site.to/a',
       notice: { id: 'expired', kind: 'attached', title: 'Old' },
       createdAt: 1000,
     });
     store1.setManualSearchTab(9, 1000);
+    store1.setAttemptedAutoAttach(9, 'site.to/a');
     await store1.flush();
 
     const store2 = new BackgroundTabStateStore(storage, {
@@ -96,6 +107,14 @@ describe('BackgroundTabStateStore', () => {
     expect(store2.consumeManualSearchTab(9, 40_000)).toBe(false);
     expect(store2.getTabOverride(9)?.episodeId).toBe(10);
 
+    // Re-add fresh notice and manual flag alongside override/pattern/titleWatch/attemptedAutoAttach,
+    // then verify clearTab deletes every single entry rather than short-circuiting on tabOverrides.
+    store2.setPendingNotice(9, {
+      pattern: 'site.to/a',
+      notice: { id: 'fresh', kind: 'attached', title: 'New' },
+      createdAt: 40_000,
+    });
+    store2.setManualSearchTab(9, 40_000);
     store2.clearTab(9);
     await store2.flush();
 
@@ -104,14 +123,53 @@ describe('BackgroundTabStateStore', () => {
     expect(store3.getTabOverride(9)).toBeUndefined();
     expect(store3.getLastTabPattern(9)).toBeNull();
     expect(store3.getTabTitleWatch(9)).toBeUndefined();
+    expect(store3.getPendingNotice(9)).toBeUndefined();
+    expect(store3.consumeManualSearchTab(9, 41_000)).toBe(false);
+    expect(store3.getAttemptedAutoAttach(9)).toBeUndefined();
+  });
+
+  it('skips redundant session storage writes when state is unchanged or pattern is null', async () => {
+    const storage = createFakeSessionStorage();
+    const setSpy = vi.spyOn(storage, 'set');
+    const store = new BackgroundTabStateStore(storage);
+    await store.ensureHydrated(1000);
+
+    store.setLastTabPattern(5, null);
+    const titleState = {
+      pattern: 'site.to/ep-1',
+      lastTitle: 'Title',
+      staleTitleFromPrevPattern: null,
+      urlChangedAtMs: 1000,
+      gaveUpOnStaleTitle: false,
+    };
+    store.setTabTitleWatch(5, titleState);
+    await store.flush();
+    expect(setSpy).toHaveBeenCalledTimes(1);
+
+    store.setTabTitleWatch(5, { ...titleState });
+    store.setAttemptedAutoAttach(5, 'site.to/ep-1');
+    await store.flush();
+    expect(setSpy).toHaveBeenCalledTimes(2);
+
+    store.setAttemptedAutoAttach(5, 'site.to/ep-1');
+    await Promise.resolve();
+    expect(setSpy).toHaveBeenCalledTimes(2);
   });
 });
 
 describe('MV3 Anki retry alarm & manifest permissions', () => {
-  it('registers the alarm and invokes callback only for the matching alarm name', () => {
+  it('registers the alarm, skips rescheduling an existing alarm, and invokes callback on tick', async () => {
     const listeners: Array<(alarm: AlarmLike) => void> = [];
     const createSpy = vi.fn();
+    const getSpy = vi
+      .fn<() => Promise<AlarmLike | undefined>>()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({
+        name: ANKI_RETRY_ALARM_NAME,
+        periodInMinutes: ANKI_RETRY_PERIOD_MINUTES,
+      });
     const fakeAlarms: AlarmsApiLike = {
+      get: getSpy,
       create: createSpy,
       onAlarm: {
         addListener: (cb) => {
@@ -122,14 +180,23 @@ describe('MV3 Anki retry alarm & manifest permissions', () => {
     const onTick = vi.fn();
 
     expect(setupAnkiRetryAlarm(fakeAlarms, onTick)).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createSpy).toHaveBeenCalledTimes(1);
     expect(createSpy).toHaveBeenCalledWith(ANKI_RETRY_ALARM_NAME, {
       periodInMinutes: ANKI_RETRY_PERIOD_MINUTES,
     });
 
+    // Subsequent worker wakeups with matching alarm already registered should not recreate/reset it.
+    expect(setupAnkiRetryAlarm(fakeAlarms, onTick)).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
     for (const listener of listeners) listener({ name: 'other-alarm' });
     expect(onTick).not.toHaveBeenCalled();
 
-    for (const listener of listeners) listener({ name: ANKI_RETRY_ALARM_NAME });
+    listeners[0]!({ name: ANKI_RETRY_ALARM_NAME });
     expect(onTick).toHaveBeenCalledTimes(1);
     expect(setupAnkiRetryAlarm(null, onTick)).toBe(false);
   });

@@ -161,7 +161,6 @@ export default defineBackground(() => {
 
   const tabStateStore = new BackgroundTabStateStore(getSessionStorage());
   const inFlightAutoAttach = new Map<string, Promise<TriggerAutoAttachResponse>>();
-  const attemptedAutoAttach = new Map<number, string>();
   const transcriptCache = new EpisodeTranscriptCache(getSessionStorage());
   const unconfiguredHintTracker = new UnconfiguredServerHintTracker(getSessionStorage());
   const audioUnavailableHintTracker = new AudioUnavailableHintTracker(getSessionStorage());
@@ -230,13 +229,16 @@ export default defineBackground(() => {
 
   // Opportunistically retry queued Anki cards on startup & via MV3 alarms across SW restarts.
   void flushAnkiQueueNow();
-  setupAnkiRetryAlarm(getAlarmsApi(), () => {
+  const retryQueuedAnki = () => {
     void ankiQueue.list().then((items) => {
       if (items.length > 0) {
         void flushAnkiQueueNow();
       }
     });
-  });
+  };
+  if (!setupAnkiRetryAlarm(getAlarmsApi(), retryQueuedAnki)) {
+    setInterval(retryQueuedAnki, 60_000);
+  }
 
   function getActiveNotice(tabId: number | null, pattern: string | null): AutoAttachNotice | null {
     if (tabId === null || !pattern) return null;
@@ -398,12 +400,12 @@ export default defineBackground(() => {
       return existingFlight;
     }
 
-    if (!forceRetry && attemptedAutoAttach.get(tabId) === decision.pattern) {
+    if (!forceRetry && tabStateStore.getAttemptedAutoAttach(tabId) === decision.pattern) {
       return { status: 'skipped' };
     }
 
     const task = (async (): Promise<TriggerAutoAttachResponse> => {
-      attemptedAutoAttach.set(tabId, decision.pattern);
+      tabStateStore.setAttemptedAutoAttach(tabId, decision.pattern);
 
       const res = await executeApiCall<AutoImportOut>(settings, '/episodes/auto', {
         method: 'POST',
@@ -497,6 +499,7 @@ export default defineBackground(() => {
   }
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    // Once hydrated, ensureHydrated resolves synchronously in one microtask so event order stays stable.
     void (async () => {
       await tabStateStore.ensureHydrated();
       const currentUrl = changeInfo.url ?? tab.url ?? '';
@@ -510,7 +513,7 @@ export default defineBackground(() => {
           if (prevOverride && prevOverride.pattern !== pattern) {
             tabStateStore.deleteTabOverride(tabId);
           }
-          attemptedAutoAttach.delete(tabId);
+          tabStateStore.deleteAttemptedAutoAttach(tabId);
           tabStateStore.deletePendingNotice(tabId);
 
           // On SPA navigation, push the new URL's state immediately so stale subtitles clear
@@ -519,7 +522,7 @@ export default defineBackground(() => {
         }
       } else if (changeInfo.status === 'loading') {
         // Full page reload: allow auto-attach to run again if unattached.
-        attemptedAutoAttach.delete(tabId);
+        tabStateStore.deleteAttemptedAutoAttach(tabId);
       }
 
       const { nextState, readiness } = advanceTabTitleWatch({
@@ -539,14 +542,20 @@ export default defineBackground(() => {
           void runAutoAttachForTab(tabId, currentUrl, changeInfo.title ?? tab.title ?? '');
         }
       }
-    })();
+    })().catch(() => {
+      // Ignore transient tab-inspection errors during tab shutdown
+    });
   });
 
   browser.tabs.onRemoved.addListener((tabId) => {
-    attemptedAutoAttach.delete(tabId);
-    void tabStateStore.ensureHydrated().then(() => {
-      tabStateStore.clearTab(tabId);
-    });
+    void tabStateStore
+      .ensureHydrated()
+      .then(() => {
+        tabStateStore.clearTab(tabId);
+      })
+      .catch(() => {
+        // Ignore session cleanup errors
+      });
   });
 
   browser.runtime.onMessage.addListener(

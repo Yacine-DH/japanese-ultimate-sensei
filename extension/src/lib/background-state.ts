@@ -25,6 +25,7 @@ interface SerializedTabState {
   tabTitleWatch?: Array<[number, TabTitleWatchState]>;
   pendingNotices?: Array<[number, PendingNoticeEntry]>;
   manualSearchTabs?: Array<[number, number]>;
+  attemptedAutoAttach?: Array<[number, string]>;
 }
 
 function isValidOverride(value: unknown): value is TabOverride {
@@ -61,6 +62,17 @@ function isValidTitleWatch(value: unknown): value is TabTitleWatchState {
   );
 }
 
+function isSameTitleWatch(a: TabTitleWatchState | undefined, b: TabTitleWatchState): boolean {
+  if (!a) return false;
+  return (
+    a.pattern === b.pattern &&
+    a.lastTitle === b.lastTitle &&
+    a.staleTitleFromPrevPattern === b.staleTitleFromPrevPattern &&
+    a.urlChangedAtMs === b.urlChangedAtMs &&
+    a.gaveUpOnStaleTitle === b.gaveUpOnStaleTitle
+  );
+}
+
 /**
  * Persists ephemeral MV3 service-worker tab maps in `browser.storage.session` so 30 s worker
  * suspension does not erase manual tab overrides, `#113` SPA stale-title guards, pending
@@ -75,6 +87,7 @@ export class BackgroundTabStateStore {
   private readonly tabTitleWatch = new Map<number, TabTitleWatchState>();
   private readonly pendingNotices = new Map<number, PendingNoticeEntry>();
   private readonly manualSearchTabs = new Map<number, number>();
+  private readonly attemptedAutoAttach = new Map<number, string>();
   private hydrated = false;
   private hydrationPromise: Promise<void> | null = null;
   private persistDirty = false;
@@ -105,7 +118,11 @@ export class BackgroundTabStateStore {
           if (raw && typeof raw === 'object') {
             if (Array.isArray(raw.tabOverrides)) {
               for (const [tabId, entry] of raw.tabOverrides) {
-                if (typeof tabId === 'number' && isValidOverride(entry) && !this.tabOverrides.has(tabId)) {
+                if (
+                  typeof tabId === 'number' &&
+                  isValidOverride(entry) &&
+                  !this.tabOverrides.has(tabId)
+                ) {
                   this.tabOverrides.set(tabId, entry);
                 }
               }
@@ -123,7 +140,11 @@ export class BackgroundTabStateStore {
             }
             if (Array.isArray(raw.tabTitleWatch)) {
               for (const [tabId, state] of raw.tabTitleWatch) {
-                if (typeof tabId === 'number' && isValidTitleWatch(state) && !this.tabTitleWatch.has(tabId)) {
+                if (
+                  typeof tabId === 'number' &&
+                  isValidTitleWatch(state) &&
+                  !this.tabTitleWatch.has(tabId)
+                ) {
                   this.tabTitleWatch.set(tabId, state);
                 }
               }
@@ -149,6 +170,17 @@ export class BackgroundTabStateStore {
                   !this.manualSearchTabs.has(tabId)
                 ) {
                   this.manualSearchTabs.set(tabId, ts);
+                }
+              }
+            }
+            if (Array.isArray(raw.attemptedAutoAttach)) {
+              for (const [tabId, pattern] of raw.attemptedAutoAttach) {
+                if (
+                  typeof tabId === 'number' &&
+                  typeof pattern === 'string' &&
+                  !this.attemptedAutoAttach.has(tabId)
+                ) {
+                  this.attemptedAutoAttach.set(tabId, pattern);
                 }
               }
             }
@@ -201,6 +233,7 @@ export class BackgroundTabStateStore {
           tabTitleWatch: Array.from(this.tabTitleWatch.entries()),
           pendingNotices: Array.from(this.pendingNotices.entries()),
           manualSearchTabs: Array.from(this.manualSearchTabs.entries()),
+          attemptedAutoAttach: Array.from(this.attemptedAutoAttach.entries()),
         };
         try {
           await this.sessionStorage.set({ [BACKGROUND_TAB_STATE_KEY]: snapshot });
@@ -215,7 +248,13 @@ export class BackgroundTabStateStore {
   }
 
   async flush(): Promise<void> {
-    await this.queuePersist();
+    while (this.persistPromise || this.persistDirty) {
+      if (this.persistPromise) {
+        await this.persistPromise;
+      } else {
+        await this.queuePersist();
+      }
+    }
   }
 
   getTabOverride(tabId: number): TabOverride | undefined {
@@ -238,7 +277,13 @@ export class BackgroundTabStateStore {
   }
 
   setLastTabPattern(tabId: number, pattern: string | null): void {
-    if (this.lastTabPattern.get(tabId) === pattern && this.lastTabPattern.has(tabId)) {
+    if (pattern === null) {
+      if (this.lastTabPattern.delete(tabId)) {
+        void this.queuePersist();
+      }
+      return;
+    }
+    if (this.lastTabPattern.get(tabId) === pattern) {
       return;
     }
     this.lastTabPattern.set(tabId, pattern);
@@ -250,8 +295,35 @@ export class BackgroundTabStateStore {
   }
 
   setTabTitleWatch(tabId: number, state: TabTitleWatchState): void {
+    if (state.pattern === null && state.staleTitleFromPrevPattern === null && !state.lastTitle) {
+      if (this.tabTitleWatch.delete(tabId)) {
+        void this.queuePersist();
+      }
+      return;
+    }
+    if (isSameTitleWatch(this.tabTitleWatch.get(tabId), state)) {
+      return;
+    }
     this.tabTitleWatch.set(tabId, state);
     void this.queuePersist();
+  }
+
+  getAttemptedAutoAttach(tabId: number): string | undefined {
+    return this.attemptedAutoAttach.get(tabId);
+  }
+
+  setAttemptedAutoAttach(tabId: number, pattern: string): void {
+    if (this.attemptedAutoAttach.get(tabId) === pattern) {
+      return;
+    }
+    this.attemptedAutoAttach.set(tabId, pattern);
+    void this.queuePersist();
+  }
+
+  deleteAttemptedAutoAttach(tabId: number): void {
+    if (this.attemptedAutoAttach.delete(tabId)) {
+      void this.queuePersist();
+    }
   }
 
   getPendingNotice(tabId: number): PendingNoticeEntry | undefined {
@@ -284,13 +356,16 @@ export class BackgroundTabStateStore {
   }
 
   clearTab(tabId: number): void {
-    const changed =
-      this.tabOverrides.delete(tabId) ||
-      this.lastTabPattern.delete(tabId) ||
-      this.tabTitleWatch.delete(tabId) ||
-      this.pendingNotices.delete(tabId) ||
-      this.manualSearchTabs.delete(tabId);
-    if (changed) {
+    // Evaluate every delete without short-circuiting so all maps purge cleanly.
+    const deletions = [
+      this.tabOverrides.delete(tabId),
+      this.lastTabPattern.delete(tabId),
+      this.tabTitleWatch.delete(tabId),
+      this.pendingNotices.delete(tabId),
+      this.manualSearchTabs.delete(tabId),
+      this.attemptedAutoAttach.delete(tabId),
+    ];
+    if (deletions.some(Boolean)) {
       void this.queuePersist();
     }
   }
@@ -298,9 +373,11 @@ export class BackgroundTabStateStore {
 
 export interface AlarmLike {
   name: string;
+  periodInMinutes?: number;
 }
 
 export interface AlarmsApiLike {
+  get?(name: string): Promise<AlarmLike | null | undefined> | AlarmLike | null | undefined;
   create(name: string, alarmInfo: { periodInMinutes: number }): void | Promise<void>;
   onAlarm?: {
     addListener(cb: (alarm: AlarmLike) => void): void;
@@ -309,7 +386,7 @@ export interface AlarmsApiLike {
 
 /**
  * Registers the periodic MV3 alarm used to retry queued AnkiConnect cards even after the
- * service worker sleeps.
+ * service worker sleeps, avoiding rescheduling an already-configured alarm on every wake.
  */
 export function setupAnkiRetryAlarm(
   alarmsApi: AlarmsApiLike | null | undefined,
@@ -324,10 +401,17 @@ export function setupAnkiRetryAlarm(
     }
   });
   try {
-    void Promise.resolve(
-      alarmsApi.create(ANKI_RETRY_ALARM_NAME, { periodInMinutes: ANKI_RETRY_PERIOD_MINUTES }),
-    ).catch(() => {
-      // Ignore alarm creation errors
+    const ensureCreated = async () => {
+      if (typeof alarmsApi.get === 'function') {
+        const existing = await alarmsApi.get(ANKI_RETRY_ALARM_NAME);
+        if (existing && existing.periodInMinutes === ANKI_RETRY_PERIOD_MINUTES) {
+          return;
+        }
+      }
+      await alarmsApi.create(ANKI_RETRY_ALARM_NAME, { periodInMinutes: ANKI_RETRY_PERIOD_MINUTES });
+    };
+    void ensureCreated().catch(() => {
+      // Ignore alarm lookup/creation errors
     });
   } catch {
     return false;
