@@ -19,16 +19,19 @@ function EpisodeUnderstandingBar({ episodeId }: { episodeId: number }) {
     return observeOnceInView(containerRef.current, () => setInView(true));
   }, [inView]);
 
-  const { data, isLoading } = useQuery({
+  const { data } = useQuery({
     queryKey: ['understanding', episodeId],
     queryFn: ({ signal }) =>
-      understandingLimiter.run(() => apiClient.getEpisodeUnderstanding(episodeId), signal),
+      understandingLimiter.run(
+        (innerSignal) => apiClient.getEpisodeUnderstanding(episodeId, { signal: innerSignal }),
+        signal,
+      ),
     enabled: inView,
     retry: false,
     staleTime: 60_000,
   });
 
-  if (!inView || isLoading || !data) {
+  if (!data) {
     return (
       <div ref={containerRef} className="space-y-1.5">
         <div className="h-2 w-full rounded-full bg-chip overflow-hidden" />

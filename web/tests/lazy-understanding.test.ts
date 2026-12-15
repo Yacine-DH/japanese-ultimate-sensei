@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../src/api/client';
 import {
   createConcurrencyLimiter,
   DEFAULT_UNDERSTANDING_CONCURRENCY,
@@ -42,8 +43,10 @@ describe('Library lazy understanding concurrency & visibility helpers', () => {
     expect(limiter.activeCount()).toBe(4);
     expect(limiter.pendingCount()).toBe(21);
 
-    // Drain in waves as slots become free.
-    while (resolvers.length > 0 || limiter.pendingCount() > 0) {
+    // Drain in waves as slots become free (bounded guard prevents infinite hang on regressions).
+    let drainTicks = 0;
+    while ((resolvers.length > 0 || limiter.pendingCount() > 0) && drainTicks < 500) {
+      drainTicks += 1;
       const nextResolve = resolvers.shift();
       if (nextResolve) {
         nextResolve();
@@ -51,6 +54,7 @@ describe('Library lazy understanding concurrency & visibility helpers', () => {
       await Promise.resolve();
       await Promise.resolve();
     }
+    expect(drainTicks).toBeLessThan(500);
 
     const results = await Promise.all(tasks);
     expect(peak).toBe(4);
@@ -85,6 +89,29 @@ describe('Library lazy understanding concurrency & visibility helpers', () => {
 
     releaseFirst();
     await expect(first).resolves.toBe('first');
+  });
+
+  it('threads AbortSignal throughlimiter and apiClient.getEpisodeUnderstanding to fetch', async () => {
+    const originalFetch = globalThis.fetch;
+    const ac = new AbortController();
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ token_pct: 50 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      const limiter = createConcurrencyLimiter(1);
+      await limiter.run(
+        (innerSignal) => apiClient.getEpisodeUnderstanding(9, { signal: innerSignal }),
+        ac.signal,
+      );
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const init = (fetchSpy.mock.calls[0] as unknown[])[1] as RequestInit | undefined;
+      expect(init?.signal).toBe(ac.signal);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it('observes viewport entry once via IntersectionObserver and falls back when missing', () => {
