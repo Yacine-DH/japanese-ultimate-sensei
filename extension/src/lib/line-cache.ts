@@ -31,14 +31,18 @@ export class EpisodeTranscriptCache {
   >();
   private readonly sessionStorage: SessionStorageLike | null;
   private readonly maxEpisodes: number;
-  private lruOrder: number[] = [];
+  private lruOrder: number[] | null = null;
+  private lruHydrationPromise: Promise<number[]> | null = null;
+  private lruOpQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     sessionStorage: SessionStorageLike | null = null,
     maxEpisodes: number = DEFAULT_MAX_CACHED_EPISODES,
   ) {
     this.sessionStorage = sessionStorage;
-    this.maxEpisodes = Math.max(1, Math.floor(maxEpisodes));
+    this.maxEpisodes = Number.isFinite(maxEpisodes)
+      ? Math.max(1, Math.floor(maxEpisodes))
+      : DEFAULT_MAX_CACHED_EPISODES;
   }
 
   private epKey(episodeId: number): string {
@@ -106,32 +110,43 @@ export class EpisodeTranscriptCache {
     }
   }
 
-  private async readLruOrder(): Promise<number[]> {
-    const persisted = await this.readIdList(CACHED_EPISODE_LRU_KEY, []);
-    if (persisted.length > 0) {
-      const merged = [...persisted];
-      for (const id of this.lruOrder) {
-        if (!merged.includes(id)) merged.push(id);
-      }
-      for (const id of this.episodes.keys()) {
-        if (!merged.includes(id)) merged.push(id);
-      }
-      for (const id of this.lines.keys()) {
-        if (!merged.includes(id)) merged.push(id);
-      }
-      return merged;
-    }
-    const fallback = await this.readIdList(CACHED_LINE_IDS_KEY, [
-      ...this.lruOrder,
-      ...this.episodes.keys(),
-      ...this.lines.keys(),
-    ]);
-    return fallback;
+  private enqueueLruOp<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.lruOpQueue.then(op, op);
+    this.lruOpQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
-  private async evictEpisodeStorage(episodeId: number): Promise<void> {
-    this.episodes.delete(episodeId);
-    this.lines.delete(episodeId);
+  private async ensureLruOrder(): Promise<number[]> {
+    if (this.lruOrder !== null) {
+      return this.lruOrder;
+    }
+    if (this.lruHydrationPromise) {
+      return this.lruHydrationPromise;
+    }
+    this.lruHydrationPromise = (async () => {
+      const persisted = await this.readIdList(CACHED_EPISODE_LRU_KEY, []);
+      const order =
+        persisted.length > 0
+          ? [...persisted]
+          : await this.readIdList(CACHED_LINE_IDS_KEY, []);
+      for (const id of this.episodes.keys()) {
+        if (!order.includes(id)) order.push(id);
+      }
+      for (const id of this.lines.keys()) {
+        if (!order.includes(id)) order.push(id);
+      }
+      this.lruOrder = order;
+      return order;
+    })().finally(() => {
+      this.lruHydrationPromise = null;
+    });
+    return this.lruHydrationPromise;
+  }
+
+  private async removeEpisodeStorageKeys(episodeId: number): Promise<void> {
     if (this.sessionStorage?.remove) {
       try {
         await this.sessionStorage.remove(this.epKey(episodeId));
@@ -143,45 +158,65 @@ export class EpisodeTranscriptCache {
   }
 
   private async touchEpisodeLru(episodeId: number): Promise<void> {
-    const currentOrder = await this.readLruOrder();
-    const nextOrder = currentOrder.filter((id) => id !== episodeId);
-    nextOrder.push(episodeId);
-
-    const evicted: number[] = [];
-    while (nextOrder.length > this.maxEpisodes) {
-      const oldest = nextOrder.shift();
-      if (oldest === undefined) break;
-      evicted.push(oldest);
-      await this.evictEpisodeStorage(oldest);
+    if (this.lruOrder !== null && this.lruOrder[this.lruOrder.length - 1] === episodeId) {
+      return;
     }
 
-    this.lruOrder = nextOrder;
-
-    if (this.sessionStorage) {
-      try {
-        await this.sessionStorage.set({ [CACHED_EPISODE_LRU_KEY]: nextOrder });
-        if (evicted.length > 0) {
-          const evictedSet = new Set(evicted);
-          const lineIds = (await this.readCachedLineIds()).filter((id) => !evictedSet.has(id));
-          await this.sessionStorage.set({ [CACHED_LINE_IDS_KEY]: lineIds });
-        }
-      } catch {
-        // Ignore session storage errors
+    await this.enqueueLruOp(async () => {
+      const currentOrder = await this.ensureLruOrder();
+      if (currentOrder[currentOrder.length - 1] === episodeId) {
+        return;
       }
-    }
+
+      const nextOrder = currentOrder.filter((id) => id !== episodeId);
+      nextOrder.push(episodeId);
+
+      const evicted: number[] = [];
+      while (nextOrder.length > this.maxEpisodes) {
+        const oldest = nextOrder.shift();
+        if (oldest === undefined) break;
+        evicted.push(oldest);
+        this.episodes.delete(oldest);
+        this.lines.delete(oldest);
+      }
+
+      this.lruOrder = nextOrder;
+
+      // Persist the pruned LRU order before removing evicted keys so a worker restart cannot
+      // observe stale LRU pointers to deleted or half-evicted entries.
+      if (this.sessionStorage) {
+        try {
+          const payload: Record<string, unknown> = { [CACHED_EPISODE_LRU_KEY]: nextOrder };
+          if (evicted.length > 0) {
+            const evictedSet = new Set(evicted);
+            const lineIds = (await this.readCachedLineIds()).filter((id) => !evictedSet.has(id));
+            payload[CACHED_LINE_IDS_KEY] = lineIds;
+          }
+          await this.sessionStorage.set(payload);
+        } catch {
+          // Ignore session storage errors
+        }
+      }
+
+      for (const oldest of evicted) {
+        await this.removeEpisodeStorageKeys(oldest);
+      }
+    });
   }
 
   private async removeFromLru(episodeId: number): Promise<void> {
-    const currentOrder = await this.readLruOrder();
-    const nextOrder = currentOrder.filter((id) => id !== episodeId);
-    this.lruOrder = nextOrder;
-    if (this.sessionStorage) {
-      try {
-        await this.sessionStorage.set({ [CACHED_EPISODE_LRU_KEY]: nextOrder });
-      } catch {
-        // Ignore session storage errors
+    await this.enqueueLruOp(async () => {
+      const currentOrder = await this.ensureLruOrder();
+      const nextOrder = currentOrder.filter((id) => id !== episodeId);
+      this.lruOrder = nextOrder;
+      if (this.sessionStorage) {
+        try {
+          await this.sessionStorage.set({ [CACHED_EPISODE_LRU_KEY]: nextOrder });
+        } catch {
+          // Ignore session storage errors
+        }
       }
-    }
+    });
   }
 
   private async readCachedLinesForEpisode(episodeId: number): Promise<LineOut[] | null> {
@@ -413,7 +448,9 @@ export class EpisodeTranscriptCache {
   }
 
   async invalidateEpisode(episodeId: number): Promise<void> {
-    await this.evictEpisodeStorage(episodeId);
+    this.episodes.delete(episodeId);
+    this.lines.delete(episodeId);
+    await this.removeEpisodeStorageKeys(episodeId);
     await this.removeCachedLineId(episodeId);
     await this.removeFromLru(episodeId);
   }

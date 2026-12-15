@@ -323,4 +323,53 @@ describe('lazy transcript loading and background cache (#3)', () => {
     expect(store.has('sensei_cache_lines_5')).toBe(false);
     expect(store.has('sensei_cache_lines_4')).toBe(true);
   });
+
+  it('serializes concurrent LRU updates, skips MRU storage writes, and guards non-finite maxEpisodes', async () => {
+    const store = new Map<string, unknown>();
+    const setSpy = vi.fn(async (items: Record<string, unknown>) => {
+      await new Promise((r) => setTimeout(r, 2));
+      for (const [k, v] of Object.entries(items)) {
+        store.set(k, v);
+      }
+    });
+    const session: SessionStorageLike = {
+      async get(key) {
+        await Promise.resolve();
+        return store.has(key) ? { [key]: store.get(key) } : {};
+      },
+      set: setSpy,
+      async remove(key) {
+        store.delete(key);
+      },
+    };
+
+    // NaN falls back to DEFAULT_MAX_CACHED_EPISODES instead of becoming unbounded.
+    const cache = new EpisodeTranscriptCache(session, Number.NaN);
+    const epFetcher = async (id: number) => ({ ok: true, status: 200, data: makeEpisode(id) });
+
+    for (let id = 1; id <= 5; id++) {
+      await cache.getEpisode(id, () => epFetcher(id));
+    }
+
+    // Repeated MRU hit on episode 5 should perform zero sessionStorage writes.
+    setSpy.mockClear();
+    await cache.getEpisode(5, () => epFetcher(5));
+    expect(setSpy).not.toHaveBeenCalled();
+
+    // Concurrent touches of 6 and 7 must serialize without leaving 6 untracked.
+    await Promise.all([
+      cache.getEpisode(6, () => epFetcher(6)),
+      cache.getEpisode(7, () => epFetcher(7)),
+    ]);
+
+    const lruList = store.get('sensei_cache_lru_ids') as number[];
+    expect(lruList).toHaveLength(DEFAULT_MAX_CACHED_EPISODES);
+    expect(lruList).toEqual([3, 4, 5, 6, 7]);
+    expect(store.has('sensei_cache_ep_1')).toBe(false);
+    expect(store.has('sensei_cache_ep_2')).toBe(false);
+
+    // invalidateEpisode removes the id from the LRU list as well.
+    await cache.invalidateEpisode(7);
+    expect(store.get('sensei_cache_lru_ids')).toEqual([3, 4, 5, 6]);
+  });
 });
