@@ -106,6 +106,11 @@ describe('web built-in player helpers (W-6 / #32)', () => {
     expect(shouldAutoPauseAfterLine([1], [], false)).toBe(false);
   });
 
+  it('replays the first active line when multiple lines overlap (matching extension/replay.ts)', () => {
+    const overlapping = [makeLine(10, 2_000, 7_000), makeLine(11, 3_000, 8_000)];
+    expect(findPlayerLineToReplay(overlapping, 4_000, 0)?.id).toBe(10);
+  });
+
   it('accumulates watch-time heartbeats every 30 s and flushes on pause', () => {
     const acc = new PlayerWatchAccumulator(30_000);
     let now = 10_000;
