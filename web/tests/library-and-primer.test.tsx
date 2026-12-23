@@ -209,7 +209,7 @@ describe('EpisodeUnderstandingBar and PreWatchPrimer integration', () => {
       learnButtons[0]!.click();
     });
     await vi.waitFor(() => {
-      expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/cards'))).toBe(true);
+      expect(container.textContent).toContain('Added to Learn ✓');
     });
     const cardPost = calls.find((c) => c.method === 'POST' && c.url.endsWith('/cards'));
     expect(JSON.parse(cardPost!.body ?? '{}')).toMatchObject({ word_id: 11 });
@@ -222,13 +222,12 @@ describe('EpisodeUnderstandingBar and PreWatchPrimer integration', () => {
       knownButtons[knownButtons.length - 1]!.click();
     });
     await vi.waitFor(() => {
-      expect(calls.some((c) => c.method === 'POST' && c.url.includes('/words/22/status'))).toBe(
-        true,
-      );
+      expect(container.textContent).toContain('Known ✓');
     });
     const statusPost = calls.find(
       (c) => c.method === 'POST' && c.url.includes('/words/22/status'),
     );
     expect(JSON.parse(statusPost!.body ?? '{}')).toMatchObject({ status: 'known' });
+    expect(calls.some((c) => c.url.includes('/reviews/due'))).toBe(false);
   });
 });
