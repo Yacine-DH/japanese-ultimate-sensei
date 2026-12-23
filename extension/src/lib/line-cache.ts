@@ -413,10 +413,6 @@ export class EpisodeTranscriptCache {
     await this.touchEpisodeLru(episode.id);
   }
 
-  async updateEpisodeOffset(episodeId: number, subOffsetMs: number): Promise<void> {
-    await this.updateEpisodeSync(episodeId, subOffsetMs);
-  }
-
   async updateEpisodeSync(
     episodeId: number,
     subOffsetMs: number,

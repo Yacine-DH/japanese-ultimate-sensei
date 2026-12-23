@@ -1,4 +1,5 @@
 import type { ApiCallResponse, CardCreate, CardCreated, MissedWord } from '../api/client';
+import { formatDurationTimestamp } from './format';
 import type { GlossLanguage } from './settings';
 
 export interface MissedPromptTriggerInput {
@@ -38,10 +39,7 @@ export function pickMissedGloss(item: MissedWord, lang: GlossLanguage): string {
 }
 
 export function formatMissedTimestamp(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+  return formatDurationTimestamp(ms);
 }
 
 export interface BulkAddCardsResult {
