@@ -31,8 +31,11 @@ export function mountUploadPanel(
   elements: UploadPanelElements,
   deps: UploadPanelDeps,
 ): { dispose: () => void } {
+  let uploading = false;
+
   const handleSubmit = async (event: Event): Promise<void> => {
     event.preventDefault();
+    if (uploading) return;
     const file = elements.fileInput.files?.[0];
     if (!file) {
       elements.statusEl.textContent = 'Please select a subtitle file.';
@@ -46,23 +49,30 @@ export function mountUploadPanel(
       return;
     }
 
+    uploading = true;
     elements.statusEl.textContent = 'Uploading & tokenizing...';
-    const buf = await file.arrayBuffer();
-    const contentBase64 = encodeBytesToBase64(new Uint8Array(buf));
+    try {
+      const buf = await file.arrayBuffer();
+      const contentBase64 = encodeBytesToBase64(new Uint8Array(buf));
 
-    const res = await deps.uploadSubtitle({
-      filename: file.name,
-      contentBase64,
-      animeTitle: elements.animeInput.value.trim(),
-      episodeNumber,
-    });
+      const res = await deps.uploadSubtitle({
+        filename: file.name,
+        contentBase64,
+        animeTitle: elements.animeInput.value.trim(),
+        episodeNumber,
+      });
 
-    if (res.ok && res.data) {
-      elements.statusEl.textContent = `Uploaded (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known)`;
-      await deps.onEpisodeUploaded(res.data);
-      elements.form.reset();
-    } else {
-      elements.statusEl.textContent = `Error: ${res.error ?? 'Upload failed'}`;
+      if (res.ok && res.data) {
+        elements.statusEl.textContent = `Uploaded (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known)`;
+        await deps.onEpisodeUploaded(res.data);
+        elements.form.reset();
+      } else {
+        elements.statusEl.textContent = `Error: ${res.error ?? 'Upload failed'}`;
+      }
+    } catch (err) {
+      elements.statusEl.textContent = `Error: ${err instanceof Error ? err.message : 'Upload failed'}`;
+    } finally {
+      uploading = false;
     }
   };
 

@@ -229,25 +229,30 @@ export function createJimakuPanel(
     elements.statusEl.textContent = 'Downloading & tokenizing...';
     const epVal = elements.epNumInput.value.trim() ? Number(elements.epNumInput.value) : null;
 
-    const res = await deps.importFromJimaku({
-      entry_id: selectedEntry.id,
-      file_name: selectedFileName,
-      episode_number: epVal !== null && Number.isFinite(epVal) ? epVal : null,
-    });
+    try {
+      const res = await deps.importFromJimaku({
+        entry_id: selectedEntry.id,
+        file_name: selectedFileName,
+        episode_number: epVal !== null && Number.isFinite(epVal) ? epVal : null,
+      });
 
-    if (res.ok && res.data) {
-      elements.statusEl.textContent = `Imported & attached (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known).`;
-      await deps.onEpisodeImported(res.data);
-      elements.details.open = false;
-    } else {
-      elements.statusEl.textContent = formatJimakuError(res.status, res.error);
-      if (res.status === 422) {
-        const next = findNextImportableFile(files, selectedFileName);
-        if (next) {
-          selectedFileName = next.name;
-          renderFiles();
+      if (res.ok && res.data) {
+        elements.statusEl.textContent = `Imported & attached (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known).`;
+        await deps.onEpisodeImported(res.data);
+        elements.details.open = false;
+      } else {
+        elements.statusEl.textContent = formatJimakuError(res.status, res.error);
+        if (res.status === 422) {
+          const next = findNextImportableFile(files, selectedFileName);
+          if (next) {
+            selectedFileName = next.name;
+            renderFiles();
+          }
         }
       }
+    } catch (err) {
+      elements.statusEl.textContent = `Error: ${err instanceof Error ? err.message : 'Import failed'}`;
+    } finally {
       elements.importBtn.disabled = !selectedFileName;
     }
   };
