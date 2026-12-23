@@ -126,7 +126,7 @@ describe('player extracted components', () => {
           token={token}
           line={line}
           isLoading={false}
-          pickedSenses={{ lang: 'eng', isFallback: false, senses: [{ glosses: ['hero'] }] } as never}
+          pickedSenses={{ lang: 'eng', senses: [{ glosses: ['hero'], pos: ['noun'], misc: [] }] }}
           capturing={false}
           llmConfigured={true}
           onClose={onClose}
@@ -181,8 +181,8 @@ describe('player extracted components', () => {
     const buttons = Array.from(container.querySelectorAll('button'));
     expect(buttons).toHaveLength(2);
     expect(buttons[1]?.className).toContain('border-torii/70');
-    expect(buttons[0]?.textContent).toContain('0:06');
-    expect(buttons[1]?.textContent).toContain('0:14');
+    expect(buttons[0]?.textContent).toContain('00:06');
+    expect(buttons[1]?.textContent).toContain('00:14');
 
     act(() => {
       buttons[1]!.click();
