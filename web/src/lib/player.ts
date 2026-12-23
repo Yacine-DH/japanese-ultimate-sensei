@@ -676,6 +676,7 @@ export async function recordLocalLineMedia(
       onComplete: (recordedChunks: Blob[]) => void,
     ): { start: () => void; stop: () => void; finishOnce: () => void } => {
       let recorderDone = false;
+      let failed = false;
       // Guard every exit path (onerror followed by onstop, start throw, or stop throw)
       // so one recorder can never decrement `remaining` twice while a sibling still records.
       const finishOnce = () => {
@@ -687,6 +688,7 @@ export async function recordLocalLineMedia(
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onerror = () => {
+        failed = true;
         if (recorder.state !== 'inactive') {
           try {
             recorder.stop();
@@ -698,7 +700,9 @@ export async function recordLocalLineMedia(
         finishOnce();
       };
       recorder.onstop = () => {
-        onComplete(chunks);
+        if (!failed) {
+          onComplete(chunks);
+        }
         finishOnce();
       };
       return {

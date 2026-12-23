@@ -380,6 +380,7 @@ describe('web built-in player helpers (W-6 / #32)', () => {
 
       clipRec.stop();
       const errResult = await errThenStopPromise;
+      expect(errResult.audio).toBeNull();
       expect(errResult.clip?.filename).toBe('line-clip.webm');
     } finally {
       globalThis.MediaRecorder = origMediaRecorder;
