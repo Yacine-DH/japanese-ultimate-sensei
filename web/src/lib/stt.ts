@@ -1,4 +1,5 @@
 import type { SttJobOut, SttStatus } from '../api/client';
+import { formatByteSize, formatTimestampMs as formatSharedTimestampMs } from './format';
 
 export type SttJobStatus = SttJobOut['status'];
 
@@ -89,15 +90,7 @@ export function formatSttDurationMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) {
     return '';
   }
-  const totalSec = Math.floor(ms / 1000);
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  if (hours > 0) {
-    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
-  }
-  return `${minutes}:${pad(seconds)}`;
+  return formatSharedTimestampMs(ms, { padMinutes: false });
 }
 
 export function formatSttElapsedSummary(
@@ -127,11 +120,7 @@ export function formatSttElapsedSummary(
 }
 
 export function formatTransferBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return formatByteSize(bytes, { includeGb: true, roundBytes: true });
 }
 
 export interface SttAvailability {

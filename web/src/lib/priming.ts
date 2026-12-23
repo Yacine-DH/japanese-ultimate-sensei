@@ -5,6 +5,7 @@ import type {
   Understanding,
   WordListItem,
 } from '../api/client';
+import { pickPrimaryAndSecondaryGlosses } from './format';
 import { groupCardMedia, resolveMediaUrl } from './review';
 import type { GlossLanguage } from './settings';
 
@@ -61,27 +62,7 @@ export function formatPrepGlosses(
   item: Pick<MissedWord, 'gloss_en' | 'gloss_de'>,
   glossLang: GlossLanguage,
 ): PrepGlosses | null {
-  const en = item.gloss_en?.trim() ?? '';
-  const de = item.gloss_de?.trim() ?? '';
-  if (!en && !de) return null;
-
-  if (glossLang === 'ger') {
-    if (de) {
-      return {
-        primary: { lang: 'DE', text: de },
-        secondary: en && en !== de ? { lang: 'EN', text: en } : null,
-      };
-    }
-    return { primary: { lang: 'EN', text: en }, secondary: null };
-  }
-
-  if (en) {
-    return {
-      primary: { lang: 'EN', text: en },
-      secondary: de && de !== en ? { lang: 'DE', text: de } : null,
-    };
-  }
-  return { primary: { lang: 'DE', text: de }, secondary: null };
+  return pickPrimaryAndSecondaryGlosses(item.gloss_en, item.gloss_de, glossLang);
 }
 
 /**
