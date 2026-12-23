@@ -11,7 +11,6 @@ import { normalizeSyncPoints } from './timing';
 export const AUTO_SYNC_DURATION_MS = 45_000;
 export const AUTO_SYNC_MAX_BUFFERING_MS = 1_000;
 export const AUTO_SYNC_MAX_DRIFT_MS = 250;
-export const AUTO_SYNC_MIN_SEARCH_MS = 10_000;
 
 export const BACKGROUND_SYNC_INTERVAL_MS = 180_000;
 export const BACKGROUND_SYNC_SEEK_THRESHOLD_MS = 30_000;
@@ -1259,10 +1258,6 @@ export class BackgroundAutoSyncScheduler {
       this.pendingSeekSyncAtMs = null;
       this.seekOriginVideoMs = null;
     }
-  }
-
-  isEnabled(): boolean {
-    return this.enabled;
   }
 
   isUnavailableForVideo(): boolean {
