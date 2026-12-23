@@ -1,10 +1,11 @@
-import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   apiClient,
   type EpisodePatch,
   type LineOut,
+  type MediaKind,
   type SyncPoint,
   type TokenOut,
   type WordStatus,
@@ -23,14 +24,17 @@ import {
   formatOffsetLabel,
   isEditableElement,
   isSupportedVideoFile,
+  loadPlayerCaptureClip,
   normalizePlayerSyncPoints,
   PLAYER_OFFSET_STEP_MS,
   PLAYER_SLOW_REPLAY_RATE,
   PlayerWatchAccumulator,
   rankPlayerHighlightIndices,
-  recordLocalLineAudio,
+  recordLocalLineMedia,
   resolvePlayerOffsetAt,
   resolvePlayerOffsetForLine,
+  resolveRouteEpisodeSelection,
+  savePlayerCaptureClip,
   shouldAutoPauseAfterLine,
 } from '../lib/player';
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
@@ -45,14 +49,43 @@ import {
 
 type TranslationMode = 'off' | 'en' | 'de';
 
+const PlayerTranscriptRow = memo(function PlayerTranscriptRow({
+  line,
+  isActive,
+  lineOffsetMs,
+  onSeek,
+}: {
+  line: LineOut;
+  isActive: boolean;
+  lineOffsetMs: number;
+  onSeek: (line: LineOut, offsetMs: number) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSeek(line, lineOffsetMs)}
+      className={`w-full text-left rounded-lg px-2.5 py-2 text-xs transition cursor-pointer ${
+        isActive
+          ? 'bg-sun/40 border border-torii/70 text-torii-ink'
+          : 'bg-field border border-transparent hover:bg-chip text-ink-2'
+      }`}
+    >
+      <div className="font-mono text-[10px] text-faint">
+        {formatTimestampMs(Math.max(0, line.start_ms + lineOffsetMs))}
+      </div>
+      <div className="mt-0.5 leading-snug">{line.text}</div>
+    </button>
+  );
+});
+
 export function PlayerPage() {
   const { id } = useParams<{ id?: string }>();
   const routeEpisodeId = id ? Number(id) : null;
   const queryClient = useQueryClient();
   const initialSettings = useMemo(() => loadWebSettings(), []);
 
-  const [selectedEpisodeId, setSelectedEpisodeId] = useState<number | null>(
-    routeEpisodeId && Number.isFinite(routeEpisodeId) ? routeEpisodeId : null,
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState<number | null>(() =>
+    resolveRouteEpisodeSelection(routeEpisodeId),
   );
   const [explicitDetached, setExplicitDetached] = useState(false);
   const [videoFile, setVideoFile] = useState<File | null>(null);
@@ -72,6 +105,7 @@ export function PlayerPage() {
   const [revealedLineId, setRevealedLineId] = useState<number | null>(null);
   const [pauseOnHover, setPauseOnHover] = useState(true);
   const [autoPause, setAutoPause] = useState(false);
+  const [captureClip, setCaptureClip] = useState<boolean>(() => loadPlayerCaptureClip());
   const [showTranscript, setShowTranscript] = useState(true);
   const [showMissed, setShowMissed] = useState(false);
 
@@ -88,8 +122,10 @@ export function PlayerPage() {
   const skipAutoPauseOnceRef = useRef(false);
   const slowReplayEndMsRef = useRef<{ endMs: number; originalRate: number } | null>(null);
   const offsetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingOffsetPatchRef = useRef<{ episodeId: number; patch: EpisodePatch } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heartbeatRef = useRef(new PlayerWatchAccumulator());
+  const prevRouteIdRef = useRef(routeEpisodeId);
 
   const showToast = useCallback((msg: string, ms = 2200) => {
     setToast(msg);
@@ -106,6 +142,7 @@ export function PlayerPage() {
   const activeEpisodeId = explicitDetached
     ? null
     : (selectedEpisodeId ?? (routeEpisodeId ? null : (episodesQuery.data?.[0]?.id ?? null)));
+  const activeEpisodeIdRef = useRef<number | null>(activeEpisodeId);
 
   const episodeQuery = useQuery({
     queryKey: ['episode', activeEpisodeId],
@@ -150,11 +187,29 @@ export function PlayerPage() {
   const lines = useMemo(() => linesQuery.data ?? [], [linesQuery.data]);
   const llmConfigured = Boolean(llmStatusQuery.data?.configured);
 
-  // Sync subOffsetMs and piecewise sync_points when episode loads or changes
-  useEffect(() => {
+  const flushPendingOffsetPatch = useCallback(() => {
     if (offsetTimerRef.current) {
       clearTimeout(offsetTimerRef.current);
       offsetTimerRef.current = null;
+    }
+    const pending = pendingOffsetPatchRef.current;
+    pendingOffsetPatchRef.current = null;
+    if (!pending) return;
+    void apiClient
+      .patchEpisode(pending.episodeId, pending.patch)
+      .then((updated) => {
+        queryClient.setQueryData(['episode', pending.episodeId], updated);
+      })
+      .catch(() => {});
+  }, [queryClient]);
+
+  // Sync subOffsetMs and piecewise sync_points when episode loads or changes
+  useEffect(() => {
+    if (
+      pendingOffsetPatchRef.current &&
+      pendingOffsetPatchRef.current.episodeId !== episodeQuery.data?.id
+    ) {
+      flushPendingOffsetPatch();
     }
     if (episodeQuery.data) {
       const base = episodeQuery.data.sub_offset_ms;
@@ -168,7 +223,43 @@ export function PlayerPage() {
       setSyncPoints([]);
       setActiveOffsetMs(0);
     }
-  }, [episodeQuery.data]);
+  }, [episodeQuery.data, flushPendingOffsetPatch]);
+
+  // Sync selectedEpisodeId and clear stale per-episode UI state when route param changes
+  useEffect(() => {
+    const nextId = resolveRouteEpisodeSelection(routeEpisodeId);
+    if (prevRouteIdRef.current !== routeEpisodeId) {
+      prevRouteIdRef.current = routeEpisodeId;
+      flushPendingOffsetPatch();
+      setRevealedLineId(null);
+      setSubOffsetMs(0);
+      setSyncPoints([]);
+      setActiveOffsetMs(0);
+      setActiveLines([]);
+      prevActiveIdsRef.current = [];
+      setPopupToken(null);
+      setPopupLine(null);
+      setExplainLine(null);
+      setExplicitDetached(false);
+      setSelectedEpisodeId(nextId);
+      return;
+    }
+    if (nextId !== null) {
+      setSelectedEpisodeId(nextId);
+      setExplicitDetached(false);
+    }
+  }, [routeEpisodeId, flushPendingOffsetPatch]);
+
+  // Flush pending debounced sync offset and clear toast timer on unmount
+  useEffect(() => {
+    return () => {
+      flushPendingOffsetPatch();
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, [flushPendingOffsetPatch]);
 
   // Revoke object URL cleanly on change or unmount
   useEffect(() => {
@@ -203,7 +294,15 @@ export function PlayerPage() {
   const persistOffset = useCallback(
     (epId: number, patch: EpisodePatch) => {
       if (offsetTimerRef.current) clearTimeout(offsetTimerRef.current);
+      pendingOffsetPatchRef.current = { episodeId: epId, patch };
       offsetTimerRef.current = setTimeout(() => {
+        offsetTimerRef.current = null;
+        if (
+          pendingOffsetPatchRef.current?.episodeId === epId &&
+          pendingOffsetPatchRef.current?.patch === patch
+        ) {
+          pendingOffsetPatchRef.current = null;
+        }
         void apiClient
           .patchEpisode(epId, patch)
           .then((updated) => {
@@ -372,6 +471,7 @@ export function PlayerPage() {
   const handleSaveCardWithCapture = useCallback(
     async (token: TokenOut, line: LineOut | null) => {
       if (token.word_id === null || capturing) return;
+      const capturedEpisodeId = activeEpisodeId;
       const video = videoRef.current;
       setCapturing(true);
       showToast(`Capturing scene for ${token.lemma}…`, 15_000);
@@ -381,20 +481,31 @@ export function PlayerPage() {
         const capturedKinds: string[] = [];
 
         if (video) {
-          const shot = await captureLocalVideoScreenshot(video);
-          if (shot) {
+          const uploadPiece = async (
+            piece: { kind: MediaKind; blob: Blob; filename: string } | null,
+          ): Promise<{ id: number; kind: MediaKind } | null> => {
+            if (!piece) return null;
             try {
               const uploaded = await apiClient.uploadMedia({
-                file: shot.blob,
-                filename: shot.filename,
-                kind: 'screenshot',
+                file: piece.blob,
+                filename: piece.filename,
+                kind: piece.kind,
               });
-              mediaIds.push(uploaded.id);
-              capturedKinds.push('screenshot');
+              return { id: uploaded.id, kind: piece.kind };
             } catch {
-              // Screenshot optional if ffmpeg unavailable
+              return null;
             }
-          }
+          };
+
+          const screenshotUploadPromise = captureLocalVideoScreenshot(video).then((shot) =>
+            uploadPiece(shot ? { kind: 'screenshot', ...shot } : null),
+          );
+
+          let recorded: {
+            audio: { blob: Blob; filename: string } | null;
+            clip: { blob: Blob; filename: string } | null;
+          } = { audio: null, clip: null };
+
           if (line) {
             skipAutoPauseOnceRef.current = true;
             const effectiveOffsetMs = resolvePlayerOffsetAt(
@@ -402,21 +513,28 @@ export function PlayerPage() {
               subOffsetMs,
               syncPoints,
             );
-            const audio = await recordLocalLineAudio(video, line, effectiveOffsetMs);
-            if (audio) {
-              try {
-                const uploaded = await apiClient.uploadMedia({
-                  file: audio.blob,
-                  filename: audio.filename,
-                  kind: 'audio',
-                });
-                mediaIds.push(uploaded.id);
-                capturedKinds.push('audio');
-              } catch {
-                // Audio optional
-              }
+            recorded = await recordLocalLineMedia(video, line, effectiveOffsetMs, {
+              includeClip: captureClip,
+            });
+          }
+
+          const uploadedPieces = await Promise.all([
+            screenshotUploadPromise,
+            uploadPiece(recorded.audio ? { kind: 'audio', ...recorded.audio } : null),
+            uploadPiece(recorded.clip ? { kind: 'clip', ...recorded.clip } : null),
+          ]);
+
+          for (const item of uploadedPieces) {
+            if (item) {
+              mediaIds.push(item.id);
+              capturedKinds.push(item.kind);
             }
           }
+        }
+
+        if (activeEpisodeIdRef.current !== capturedEpisodeId) {
+          showToast('Save cancelled (episode changed)', 2500);
+          return;
         }
 
         const created = await apiClient.createCard({
@@ -425,11 +543,11 @@ export function PlayerPage() {
           media_ids: mediaIds,
         });
 
-        if (activeEpisodeId !== null) {
-          queryClient.setQueryData<LineOut[]>(['episode-lines', activeEpisodeId], (prev) =>
+        if (capturedEpisodeId !== null) {
+          queryClient.setQueryData<LineOut[]>(['episode-lines', capturedEpisodeId], (prev) =>
             prev ? updateWordStatusInTranscript(prev, token.word_id!, 'learning') : prev,
           );
-          void queryClient.invalidateQueries({ queryKey: ['understanding', activeEpisodeId] });
+          void queryClient.invalidateQueries({ queryKey: ['understanding', capturedEpisodeId] });
           void queryClient.invalidateQueries({ queryKey: ['reviews-due'] });
         }
         setActiveLines((prev) => updateWordStatusInTranscript(prev, token.word_id!, 'learning'));
@@ -448,7 +566,7 @@ export function PlayerPage() {
         setCapturing(false);
       }
     },
-    [capturing, subOffsetMs, syncPoints, activeEpisodeId, queryClient, showToast],
+    [capturing, captureClip, subOffsetMs, syncPoints, activeEpisodeId, queryClient, showToast],
   );
 
   const openTokenPopup = useCallback(
@@ -565,71 +683,94 @@ export function PlayerPage() {
     }
   }, []);
 
-  // Keyboard shortcuts
+  const shortcutState = {
+    popupToken,
+    popupLine,
+    explainLine,
+    videoUrl,
+    linesLength: lines.length,
+    activeLines,
+    llmConfigured,
+    closeTokenPopup,
+    mutateWordStatus: statusMutation.mutate,
+    handleSaveCardWithCapture,
+    shiftOffset,
+    syncLineNow,
+    replayLine,
+    showToast,
+  };
+  const shortcutStateRef = useRef(shortcutState);
+  useEffect(() => {
+    activeEpisodeIdRef.current = activeEpisodeId;
+    shortcutStateRef.current = shortcutState;
+  });
+
+  // Keyboard shortcuts (listener attached once; reads latest state via shortcutStateRef)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || isEditableElement(e.target)) return;
+      const cur = shortcutStateRef.current;
 
       if (e.code === 'Escape') {
-        if (popupToken) {
+        if (cur.popupToken) {
           e.preventDefault();
-          closeTokenPopup();
+          cur.closeTokenPopup();
           return;
         }
-        if (explainLine) {
+        if (cur.explainLine) {
           e.preventDefault();
           setExplainLine(null);
           return;
         }
       }
 
-      if (popupToken && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (e.code === 'KeyK' && popupToken.word_id !== null) {
+      if (cur.popupToken && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === 'KeyK' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          statusMutation.mutate({ wordId: popupToken.word_id, status: 'known' });
+          cur.mutateWordStatus({ wordId: cur.popupToken.word_id, status: 'known' });
           return;
         }
-        if (e.code === 'KeyI' && popupToken.word_id !== null) {
+        if (e.code === 'KeyI' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          statusMutation.mutate({ wordId: popupToken.word_id, status: 'ignored' });
+          cur.mutateWordStatus({ wordId: cur.popupToken.word_id, status: 'ignored' });
           return;
         }
-        if (e.code === 'KeyS' && popupToken.word_id !== null) {
+        if (e.code === 'KeyS' && cur.popupToken.word_id !== null) {
           e.preventDefault();
-          void handleSaveCardWithCapture(popupToken, popupLine);
+          void cur.handleSaveCardWithCapture(cur.popupToken, cur.popupLine);
           return;
         }
       }
 
-      if (!videoUrl || lines.length === 0) return;
+      if (!cur.videoUrl || cur.linesLength === 0) return;
 
       if (e.code === 'BracketLeft' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        shiftOffset(-PLAYER_OFFSET_STEP_MS);
+        cur.shiftOffset(-PLAYER_OFFSET_STEP_MS);
       } else if (e.code === 'BracketRight' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        shiftOffset(PLAYER_OFFSET_STEP_MS);
+        cur.shiftOffset(PLAYER_OFFSET_STEP_MS);
       } else if (e.code === 'Backslash' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        syncLineNow();
+        cur.syncLineNow();
       } else if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        replayLine(e.shiftKey);
+        cur.replayLine(e.shiftKey);
       } else if (e.code === 'KeyP' && e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setAutoPause((prev) => {
-          showToast(`Study auto-pause: ${!prev ? 'ON' : 'OFF'}`);
+          cur.showToast(`Study auto-pause: ${!prev ? 'ON' : 'OFF'}`);
           return !prev;
         });
       } else if (e.code === 'KeyT' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const line = activeLines[activeLines.length - 1];
+        const line = cur.activeLines[cur.activeLines.length - 1];
         if (line) {
           e.preventDefault();
           setRevealedLineId((prev) => (prev === line.id ? null : line.id));
         }
       } else if (e.code === 'KeyE' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const line = activeLines[activeLines.length - 1];
-        if (line && llmConfigured) {
+        const line = cur.activeLines[cur.activeLines.length - 1];
+        if (line && cur.llmConfigured) {
           e.preventDefault();
           videoRef.current?.pause();
           setExplainLine(line);
@@ -639,22 +780,7 @@ export function PlayerPage() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    popupToken,
-    popupLine,
-    explainLine,
-    videoUrl,
-    lines.length,
-    activeLines,
-    llmConfigured,
-    closeTokenPopup,
-    statusMutation,
-    handleSaveCardWithCapture,
-    shiftOffset,
-    syncLineNow,
-    replayLine,
-    showToast,
-  ]);
+  }, []);
 
   function loadLocalVideoFile(file: File | null): void {
     if (!file) return;
@@ -683,6 +809,12 @@ export function PlayerPage() {
   const topEntry = lookupQuery.data?.entries[0] ?? null;
   const pickedSenses = topEntry ? pickEntrySenses(topEntry, glossLang) : null;
   const activeIdSet = useMemo(() => new Set(activeLines.map((l) => l.id)), [activeLines]);
+  const handleSeekLine = useCallback((line: LineOut, offsetMs: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    skipAutoPauseOnceRef.current = true;
+    video.currentTime = computePlayerSeekSeconds(line, offsetMs);
+  }, []);
 
   return (
     <div className="space-y-5">
@@ -1093,6 +1225,21 @@ export function PlayerPage() {
                 />
                 Romaji
               </label>
+              <label
+                className="flex items-center gap-1 text-ink-2 cursor-pointer"
+                title="Also record a short silent video clip when saving cards"
+              >
+                <input
+                  type="checkbox"
+                  checked={captureClip}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setCaptureClip(next);
+                    savePlayerCaptureClip(next);
+                  }}
+                />
+                Clip
+              </label>
               <select
                 aria-label="Dictionary gloss language"
                 value={glossLang}
@@ -1198,32 +1345,15 @@ export function PlayerPage() {
               <span className="text-faint">Click line to seek</span>
             </div>
             <div className="overflow-y-auto space-y-1 flex-1 pr-1">
-              {lines.map((line) => {
-                const isActive = activeIdSet.has(line.id);
-                const lineOffsetMs = resolvePlayerOffsetForLine(line, subOffsetMs, syncPoints);
-                return (
-                  <button
-                    key={line.id}
-                    type="button"
-                    onClick={() => {
-                      const video = videoRef.current;
-                      if (!video) return;
-                      skipAutoPauseOnceRef.current = true;
-                      video.currentTime = computePlayerSeekSeconds(line, lineOffsetMs);
-                    }}
-                    className={`w-full text-left rounded-lg px-2.5 py-2 text-xs transition cursor-pointer ${
-                      isActive
-                        ? 'bg-sun/40 border border-torii/70 text-torii-ink'
-                        : 'bg-field border border-transparent hover:bg-chip text-ink-2'
-                    }`}
-                  >
-                    <div className="font-mono text-[10px] text-faint">
-                      {formatTimestampMs(Math.max(0, line.start_ms + lineOffsetMs))}
-                    </div>
-                    <div className="mt-0.5 leading-snug">{line.text}</div>
-                  </button>
-                );
-              })}
+              {lines.map((line) => (
+                <PlayerTranscriptRow
+                  key={line.id}
+                  line={line}
+                  isActive={activeIdSet.has(line.id)}
+                  lineOffsetMs={resolvePlayerOffsetForLine(line, subOffsetMs, syncPoints)}
+                  onSeek={handleSeekLine}
+                />
+              ))}
             </div>
           </aside>
         )}
