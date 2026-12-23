@@ -7,6 +7,7 @@ import {
   type WebConnectionCheck,
 } from '../api/client';
 import { ImportWordsPanel } from '../components/ImportWordsPanel';
+import { exportAndDownloadAnkiDeck } from '../lib/anki-export';
 import { loadIslandSettings, saveIslandSettings, type SceneQuality } from '../lib/island';
 import {
   type GlossLanguage,
@@ -42,19 +43,11 @@ export function SettingsPage() {
 
   const exportAnkiMutation = useMutation({
     mutationFn: () =>
-      apiClient.downloadAnkiApkg({
+      exportAndDownloadAnkiDeck({
         deck: exportDeck.trim() || 'Sensei',
         since: exportSince ? `${exportSince}T00:00:00Z` : undefined,
       }),
-    onSuccess: ({ blob, filename }) => {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+    onSuccess: ({ filename }) => {
       setExportMessage({ ok: true, text: `Downloaded ${filename}.` });
     },
     onError: (err) => {

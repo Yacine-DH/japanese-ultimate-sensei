@@ -8,7 +8,8 @@ import {
   type WordStatus,
 } from '../api/client';
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
-import { pickEntrySenses } from '../lib/transcript';
+import { DictionaryEntriesList } from '../components/DictionaryEntriesList';
+import { exportAndDownloadAnkiDeck } from '../lib/anki-export';
 import { useDebouncedSearch } from '../lib/hooks';
 import { ImportWordsPanel } from '../components/ImportWordsPanel';
 import {
@@ -122,16 +123,8 @@ export function WordsPage() {
   });
 
   const exportAnkiMutation = useMutation({
-    mutationFn: () => apiClient.downloadAnkiApkg({ deck: 'Sensei' }),
-    onSuccess: ({ blob, filename }) => {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+    mutationFn: () => exportAndDownloadAnkiDeck({ deck: 'Sensei' }),
+    onSuccess: ({ filename }) => {
       setNotice(`Downloaded ${filename}.`);
     },
     onError: (err) => {
@@ -562,36 +555,13 @@ export function WordsPage() {
                 </button>
               </div>
 
-              <div className="border-t border-line pt-3 space-y-3">
-                {lookupQuery.isLoading ? (
-                  <div className="text-xs text-muted">Looking up in JMdict...</div>
-                ) : lookupQuery.isError ? (
-                  <div className="text-xs text-rose-ink">
-                    {(lookupQuery.error as Error)?.message ?? 'Dictionary unavailable'}
-                  </div>
-                ) : lookupQuery.data && lookupQuery.data.entries.length > 0 ? (
-                  lookupQuery.data.entries.slice(0, 3).map((entry) => {
-                    const { lang, senses } = pickEntrySenses(entry, glossLang);
-                    return (
-                      <div key={entry.id} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs text-muted">
-                          <span>
-                            {entry.kanji[0] ?? entry.kana[0]} ({entry.kana[0]})
-                          </span>
-                          <span className="uppercase text-[10px] text-faint">{lang}</span>
-                        </div>
-                        <ol className="list-decimal list-inside text-sm text-ink space-y-1">
-                          {senses.slice(0, 5).map((sense, i) => (
-                            <li key={i}>{sense.glosses.join('; ')}</li>
-                          ))}
-                        </ol>
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="text-xs text-faint">No dictionary entries found.</div>
-                )}
-              </div>
+              <DictionaryEntriesList
+                isLoading={lookupQuery.isLoading}
+                isError={lookupQuery.isError}
+                error={lookupQuery.error}
+                entries={lookupQuery.data?.entries}
+                glossLang={glossLang}
+              />
             </>
           )}
         </aside>

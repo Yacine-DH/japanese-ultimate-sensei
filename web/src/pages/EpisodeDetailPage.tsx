@@ -8,7 +8,8 @@ import {
   type TokenOut,
   type WordStatus,
 } from '../api/client';
-import { MarkdownContent } from '../components/MarkdownContent';
+import { DictionaryEntriesList } from '../components/DictionaryEntriesList';
+import { ExplainLineInspector } from '../components/ExplainLineInspector';
 import { MissedWordsPanel } from '../components/MissedWordsPanel';
 import { PreWatchPrimer } from '../components/PreWatchPrimer';
 import { shouldApplyRequestResult } from '../lib/hooks';
@@ -28,7 +29,6 @@ import {
   formatTimestampMs,
   getTranscriptLineRomaji,
   isTokenLookupable,
-  pickEntrySenses,
   shouldShowFurigana,
   updateWordStatusInTranscript,
 } from '../lib/transcript';
@@ -804,91 +804,19 @@ export function EpisodeDetailPage() {
           )}
 
           {inspectorTab === 'explain' && explainedLine ? (
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-plum-ink">
-                      Explain Line ({llmLang.toUpperCase()})
-                    </span>
-                    <span className="text-[11px] font-mono text-faint">
-                      {formatTimestampMs(explainedLine.start_ms)}
-                    </span>
-                  </div>
-                  <div className="text-base font-medium text-ink mt-1 break-words">
-                    {explainedLine.text}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExplainedLine(null);
-                    setInspectorTab('word');
-                  }}
-                  className="text-xs text-faint hover:text-ink-2 shrink-0 cursor-pointer"
-                >
-                  Close
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!llmConfigured || isExplainingCurrent}
-                  onClick={() => requestExplainLine(explainedLine, llmLang, true)}
-                  className="btn px-2.5 py-1 disabled:opacity-50 text-xs text-ink cursor-pointer"
-                >
-                  {currentExplanation ? 'Regenerate' : `Explain (${llmLang.toUpperCase()})`}
-                </button>
-                {currentExplanation && (
-                  <span className="text-[11px] text-faint">
-                    {currentExplanation.model} · {currentExplanation.cached ? 'Cached' : 'Fresh'}
-                  </span>
-                )}
-              </div>
-
-              <div className="border-t border-line pt-3">
-                {isExplainingCurrent ? (
-                  <div className="flex items-start gap-2.5 text-xs text-ink-2 py-2">
-                    <span className="inline-block w-4 h-4 mt-0.5 rounded-full border-2 border-plum border-t-transparent animate-spin shrink-0" />
-                    <div>
-                      <div className="font-medium text-plum-ink">Explaining this line…</div>
-                      <div className="text-faint mt-0.5">
-                        Uncached calls can take 10–60 s on a small local model.
-                      </div>
-                    </div>
-                  </div>
-                ) : explainError ? (
-                  <div className="space-y-2">
-                    <div className="text-xs text-rose-ink bg-rose/20 border border-rose/50 rounded-lg p-2.5">
-                      {explainError}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={!llmConfigured}
-                      onClick={() => requestExplainLine(explainedLine, llmLang, false)}
-                      className="btn btn-plum px-3 py-1 text-xs font-semibold cursor-pointer"
-                    >
-                      Retry
-                    </button>
-                  </div>
-                ) : currentExplanation ? (
-                  <MarkdownContent text={currentExplanation.text} />
-                ) : (
-                  <div className="text-xs text-muted space-y-2">
-                    <p>No {llmLang.toUpperCase()} explanation loaded yet for this line.</p>
-                    <button
-                      type="button"
-                      disabled={!llmConfigured}
-                      onClick={() => requestExplainLine(explainedLine, llmLang, false)}
-                      className="btn btn-plum px-3 py-1.5 text-xs font-semibold cursor-pointer"
-                    >
-                      Explain in {llmLang.toUpperCase()}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
+            <ExplainLineInspector
+              line={explainedLine}
+              llmLang={llmLang}
+              llmConfigured={llmConfigured}
+              isExplaining={isExplainingCurrent}
+              error={explainError}
+              explanation={currentExplanation}
+              onClose={() => {
+                setExplainedLine(null);
+                setInspectorTab('word');
+              }}
+              onRequestExplain={requestExplainLine}
+            />
           ) : !selectedToken ? (
             <div className="text-sm text-muted space-y-1">
               <div className="font-semibold text-ink">Dictionary &amp; Grammar Inspector</div>
@@ -996,36 +924,13 @@ export function EpisodeDetailPage() {
               )}
               {cardNotice && <div className="text-xs text-leaf-ink">{cardNotice}</div>}
 
-              <div className="border-t border-line pt-3 space-y-3">
-                {lookupQuery.isLoading ? (
-                  <div className="text-xs text-muted">Looking up in JMdict...</div>
-                ) : lookupQuery.isError ? (
-                  <div className="text-xs text-rose-ink">
-                    {(lookupQuery.error as Error)?.message ?? 'Dictionary unavailable'}
-                  </div>
-                ) : lookupQuery.data && lookupQuery.data.entries.length > 0 ? (
-                  lookupQuery.data.entries.slice(0, 3).map((entry) => {
-                    const { lang, senses } = pickEntrySenses(entry, glossLang);
-                    return (
-                      <div key={entry.id} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs text-muted">
-                          <span>
-                            {entry.kanji[0] ?? entry.kana[0]} ({entry.kana[0]})
-                          </span>
-                          <span className="uppercase text-[10px] text-faint">{lang}</span>
-                        </div>
-                        <ol className="list-decimal list-inside text-sm text-ink space-y-1">
-                          {senses.slice(0, 5).map((sense, i) => (
-                            <li key={i}>{sense.glosses.join('; ')}</li>
-                          ))}
-                        </ol>
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="text-xs text-faint">No dictionary entries found.</div>
-                )}
-              </div>
+              <DictionaryEntriesList
+                isLoading={lookupQuery.isLoading}
+                isError={lookupQuery.isError}
+                error={lookupQuery.error}
+                entries={lookupQuery.data?.entries}
+                glossLang={glossLang}
+              />
             </>
           )}
         </aside>
