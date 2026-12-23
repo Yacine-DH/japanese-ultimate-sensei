@@ -78,9 +78,9 @@ import {
 import {
   type ExtensionSettings,
   getSettings,
+  hasContentRelevantStorageChange,
   isServerUrlConfigured,
   saveSettings,
-  SETTINGS_STORAGE_KEY,
 } from '../src/lib/settings';
 import {
   computeReplaySeekSeconds,
@@ -3323,7 +3323,8 @@ export default defineContentScript({
     });
 
     browser.storage.onChanged.addListener((changes) => {
-      if (changes[SETTINGS_STORAGE_KEY]) {
+      const rel = hasContentRelevantStorageChange(changes);
+      if (rel.prefsChanged) {
         void Promise.all([getSettings(), api.getTabState()]).then(([next, tabState]) => {
           settings = next;
           backgroundSyncScheduler.setEnabled(next.backgroundAutoSync);
@@ -3343,6 +3344,11 @@ export default defineContentScript({
             maybeShowUnconfiguredServerHint();
           }
           applyTabState(tabState.episodeId, tabState.enabled);
+          applyOverlayPlacement();
+        });
+      } else if (rel.positionsChanged) {
+        void getSettings().then((next) => {
+          settings = next;
           applyOverlayPlacement();
         });
       }
