@@ -397,17 +397,6 @@ export function EpisodeDetailPage() {
     },
   });
 
-  if (!Number.isFinite(episodeId)) {
-    return (
-      <div className="text-sm text-rose-ink">
-        Invalid episode ID.{' '}
-        <Link to="/library" className="underline text-torii-ink">
-          Back to Library
-        </Link>
-      </div>
-    );
-  }
-
   const lines = useMemo(() => linesQuery.data ?? [], [linesQuery.data]);
   const filteredLines = useMemo(
     () => filterTranscriptLines(lines, search, onlyUnknown),
@@ -436,6 +425,17 @@ export function EpisodeDetailPage() {
     }
     return map;
   }, [filteredLines, selectedToken]);
+
+  if (!Number.isFinite(episodeId)) {
+    return (
+      <div className="text-sm text-rose-ink">
+        Invalid episode ID.{' '}
+        <Link to="/library" className="underline text-torii-ink">
+          Back to Library
+        </Link>
+      </div>
+    );
+  }
   const ep = episodeQuery.data;
   const understanding = understandingQuery.data;
   const segments = understanding ? computeBarSegments(understanding) : null;
