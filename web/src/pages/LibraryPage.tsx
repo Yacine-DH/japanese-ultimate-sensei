@@ -10,7 +10,7 @@ import { emitIsland } from '../scene/bus';
 
 const understandingLimiter = createConcurrencyLimiter();
 
-function EpisodeUnderstandingBar({ episodeId }: { episodeId: number }) {
+export function EpisodeUnderstandingBar({ episodeId }: { episodeId: number }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
 
