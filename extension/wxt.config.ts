@@ -80,8 +80,8 @@ export default defineConfig({
         }),
     permissions:
       browser === 'firefox'
-        ? ['storage', 'activeTab', 'tabs']
-        : ['storage', 'activeTab', 'tabs', 'nativeMessaging'],
+        ? ['storage', 'activeTab', 'tabs', 'alarms']
+        : ['storage', 'activeTab', 'tabs', 'alarms', 'nativeMessaging'],
     host_permissions: ['<all_urls>'],
     ...(browser === 'firefox'
       ? {
