@@ -51,6 +51,21 @@ describe('VideoPauseCoordinator', () => {
     expect(coord.hasAny()).toBe(false);
   });
 
+  it('re-pauses when a second reason joins after playback resumed externally', () => {
+    const coord = new VideoPauseCoordinator();
+    const video = createFakeVideo(false);
+
+    expect(coord.requestPause(video, 'hover')).toBe(true);
+    expect(video.pauseCount).toBe(1);
+    // Simulate external resume while stale 'hover' reason is still held
+    video.play();
+    expect(video.paused).toBe(false);
+
+    expect(coord.requestPause(video, 'explain')).toBe(true);
+    expect(video.paused).toBe(true);
+    expect(video.pauseCount).toBe(2);
+  });
+
   it('transfers ownership cleanly from hover to explain', () => {
     const coord = new VideoPauseCoordinator();
     const video = createFakeVideo(false);

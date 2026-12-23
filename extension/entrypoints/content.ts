@@ -1087,6 +1087,8 @@ export default defineContentScript({
                     // Don't double-pause if user already left popup while recording
                     if (wasPausedByHover && !activePopupToken && video.paused) {
                       pauseCoordinator.releasePause(video, 'hover');
+                    } else if (wasPausedByHover && !activePopupToken) {
+                      pauseCoordinator.clearReason('hover');
                     }
                     syncWatchHeartbeat();
                   },

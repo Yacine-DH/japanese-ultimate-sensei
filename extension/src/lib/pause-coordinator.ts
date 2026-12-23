@@ -26,6 +26,9 @@ export class VideoPauseCoordinator {
     if (!video) return false;
     if (this.reasons.has(reason)) return true;
     if (this.reasons.size > 0) {
+      if (!video.paused) {
+        video.pause();
+      }
       this.reasons.add(reason);
       return true;
     }
