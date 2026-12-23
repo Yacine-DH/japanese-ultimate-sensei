@@ -79,6 +79,68 @@ describe('DictionaryEntriesList, ExplainLineInspector, and anki-export', () => {
     });
     expect(container.textContent).toContain('Magie; Zauberei');
     expect(container.textContent).toContain('ger');
+
+    const enOnlyEntry: DictionaryEntryItem = {
+      id: 2,
+      kanji: ['勇者'],
+      kana: ['ゆうしゃ'],
+      senses: {
+        eng: [{ glosses: ['hero'], pos: ['noun'], misc: [] }],
+        ger: [],
+      },
+    };
+    act(() => {
+      root.render(
+        <DictionaryEntriesList
+          isLoading={false}
+          isError={false}
+          error={null}
+          entries={[enOnlyEntry]}
+          glossLang="ger"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('hero');
+    expect(container.textContent).toContain('eng');
+
+    act(() => {
+      root.render(
+        <DictionaryEntriesList
+          isLoading={true}
+          isError={false}
+          error={null}
+          entries={undefined}
+          glossLang="eng"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('Looking up in JMdict...');
+
+    act(() => {
+      root.render(
+        <DictionaryEntriesList
+          isLoading={false}
+          isError={true}
+          error={new Error('Dictionary offline')}
+          entries={undefined}
+          glossLang="eng"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('Dictionary offline');
+
+    act(() => {
+      root.render(
+        <DictionaryEntriesList
+          isLoading={false}
+          isError={false}
+          error={null}
+          entries={[]}
+          glossLang="eng"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('No dictionary entries found.');
   });
 
   it('renders loading, cached/regenerate, error/retry, and idle states in ExplainLineInspector', () => {
@@ -156,6 +218,74 @@ describe('DictionaryEntriesList, ExplainLineInspector, and anki-export', () => {
       retryBtn!.click();
     });
     expect(onRequestExplain).toHaveBeenCalledWith(SAMPLE_LINE, 'en', false);
+
+    // Fresh (uncached) explanation + Close callback
+    act(() => {
+      root.render(
+        <ExplainLineInspector
+          line={SAMPLE_LINE}
+          llmLang="en"
+          llmConfigured={true}
+          isExplaining={false}
+          error={null}
+          explanation={{ ...cachedExplanation, cached: false }}
+          onClose={onClose}
+          onRequestExplain={onRequestExplain}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('local-model · Fresh');
+    const closeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Close'),
+    );
+    act(() => {
+      closeBtn!.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Idle state + Explain button click
+    act(() => {
+      root.render(
+        <ExplainLineInspector
+          line={SAMPLE_LINE}
+          llmLang="en"
+          llmConfigured={true}
+          isExplaining={false}
+          error={null}
+          explanation={null}
+          onClose={onClose}
+          onRequestExplain={onRequestExplain}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('No EN explanation loaded yet for this line.');
+    const explainIdleBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Explain in EN'),
+    );
+    act(() => {
+      explainIdleBtn!.click();
+    });
+    expect(onRequestExplain).toHaveBeenLastCalledWith(SAMPLE_LINE, 'en', false);
+
+    // Disabled buttons when LLM is not configured
+    act(() => {
+      root.render(
+        <ExplainLineInspector
+          line={SAMPLE_LINE}
+          llmLang="en"
+          llmConfigured={false}
+          isExplaining={false}
+          error={null}
+          explanation={null}
+          onClose={onClose}
+          onRequestExplain={onRequestExplain}
+        />,
+      );
+    });
+    const disabledExplainBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Explain in EN'),
+    );
+    expect(disabledExplainBtn?.disabled).toBe(true);
   });
 
   it('revokes object URL and removes anchor even when click throws in downloadBlobFile', () => {
