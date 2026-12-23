@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -116,7 +116,7 @@ function ReviewSentence({
 
 export function ReviewPage() {
   const queryClient = useQueryClient();
-  const settings = loadWebSettings();
+  const settings = useMemo(() => loadWebSettings(), []);
   const [glossLang, setGlossLang] = useState<GlossLanguage>(settings.glossLang);
   const [showRomaji, setShowRomaji] = useState(settings.romaji);
   const [revealed, setRevealed] = useState(false);

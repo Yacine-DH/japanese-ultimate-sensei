@@ -280,9 +280,6 @@ export function uploadMultipartWithProgress<T>(
 }
 
 export const apiClient = {
-  getHealth: (settings?: Pick<WebSettings, 'serverUrl' | 'apiToken'>) =>
-    apiRequest<Health>('/health', { settings }),
-
   listEpisodes: () => apiRequest<EpisodeOut[]>('/episodes'),
 
   getEpisode: (id: number) => apiRequest<EpisodeOut>(`/episodes/${id}`),
