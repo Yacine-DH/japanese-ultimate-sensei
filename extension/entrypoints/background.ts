@@ -2,59 +2,26 @@ import {
   type AnkiFlushQueueResponse,
   type AnkiModel,
   type AnkiNotePayload,
-  type AnkiPushCardResponse,
-  type AnkiTestResponse,
   type AutoAttachNoticeMessage,
   type AutoImport,
   type AutoImportOut,
-  type CaptureVisibleTabResponse,
-  type ClaimAudioUnavailableHintResponse,
-  type ClaimUnconfiguredHintResponse,
   type EpisodeOut,
   type EpisodeSyncUpdatedMessage,
   executeApiCall,
   executeMediaUpload,
   executeSubtitleUpload,
   executeSyncEpisode,
-  type GetSyncAttemptResponse,
-  type ImportReport,
-  isAnkiFlushQueueMessage,
-  isAnkiImportDeckMessage,
-  isAnkiPushCardMessage,
-  isAnkiTestMessage,
-  isApiCallMessage,
-  isCaptureVisibleTabMessage,
-  isClaimAudioUnavailableHintMessage,
-  isClaimUnconfiguredHintMessage,
-  isConsumeAutoAttachNoticeMessage,
-  isConsumeManualSearchFlagMessage,
   isGetNativeUpdateStateMessage,
-  isGetSyncAttemptMessage,
-  isGetTabStateMessage,
-  isOpenPopupSearchMessage,
-  isOpenSetupPopupMessage,
-  isRecordSyncAttemptMessage,
-  isSetTabStateMessage,
   isStartNativeUpdateMessage,
-  isSyncEpisodeMessage,
-  isTriggerAutoAttachMessage,
-  isUploadMediaMessage,
-  isUploadSubtitleMessage,
-  type LineOut,
   markAsBackgroundContext,
   type NativeUpdateStateChangedMessage,
   type NativeUpdateStateResponse,
-  type OpenPopupSearchResponse,
-  type OpenSetupPopupResponse,
-  type SyncAttemptUpdatedMessage,
   type SyncPoint,
   type TabEpisodeState,
   type TabStateChangedMessage,
-  type TranslationJob,
   type TriggerAutoAttachResponse,
-  type WordOut,
-  type WordStatus,
 } from '../src/api/client';
+import { dispatchBackgroundMessage } from '../src/lib/background-router';
 import {
   AnkiPushQueue,
   importDeckFromAnkiConnect,
@@ -69,7 +36,6 @@ import {
   extractSeriesPrefixPattern,
   formatAutoAttachFailureNotice,
   formatAutoAttachSuccessToast,
-  removeMappingsForDetach,
 } from '../src/lib/auto-attach';
 import {
   AudioUnavailableHintTracker,
@@ -562,396 +528,6 @@ export default defineBackground(() => {
       message: unknown,
       sender: { tab?: { id?: number; url?: string; title?: string; status?: string; windowId?: number } },
     ) => {
-      if (isApiCallMessage(message)) {
-        const method = (message.init?.method ?? 'GET').toUpperCase();
-        const epMatch = /^\/episodes\/(\d+)$/.exec(message.path);
-        const reprocessMatch = /^\/episodes\/(\d+)\/reprocess$/.exec(message.path);
-        const linesMatch = /^\/episodes\/(\d+)\/lines$/.exec(message.path);
-        const translateMatch = /^\/episodes\/(\d+)\/translate$/.exec(message.path);
-        const wordStatusMatch = /^\/words\/(\d+)\/status$/.exec(message.path);
-        const isBulkWordStatus = message.path === '/words/bulk-status';
-        const isCreateCard = message.path === '/cards';
-
-        if (method === 'POST' && reprocessMatch) {
-          const epId = Number(reprocessMatch[1]);
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall(settings, message.path, message.init);
-            if (res.ok) {
-              await transcriptCache.invalidateEpisode(epId);
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'GET' && epMatch) {
-          const epId = Number(epMatch[1]);
-          return transcriptCache.getEpisode(epId, async () => {
-            const settings = await getSettings();
-            return executeApiCall<EpisodeOut>(settings, message.path, message.init);
-          });
-        }
-
-        if (method === 'GET' && linesMatch) {
-          const epId = Number(linesMatch[1]);
-          return transcriptCache.getLines(epId, async () => {
-            const settings = await getSettings();
-            return executeApiCall<LineOut[]>(settings, message.path, message.init);
-          });
-        }
-
-        if (method === 'PATCH' && epMatch) {
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall<EpisodeOut>(
-              settings,
-              message.path,
-              message.init,
-            );
-            if (res.ok && res.data) {
-              await transcriptCache.setEpisode(res.data);
-              void broadcastEpisodeSyncUpdated(
-                res.data.id,
-                res.data.sub_offset_ms,
-                res.data.sync_points ?? [],
-              );
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'DELETE' && epMatch) {
-          const epId = Number(epMatch[1]);
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall(settings, message.path, message.init);
-            if (res.ok) {
-              await transcriptCache.invalidateEpisode(epId);
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'POST' && wordStatusMatch) {
-          const wordId = Number(wordStatusMatch[1]);
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall<WordOut>(
-              settings,
-              message.path,
-              message.init,
-            );
-            if (res.ok) {
-              const status =
-                res.data?.status ??
-                ((message.init?.json as { status?: WordStatus } | undefined)?.status ??
-                  'known');
-              await transcriptCache.updateWordStatus(wordId, status);
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'GET' && translateMatch) {
-          const epId = Number(translateMatch[1]);
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall<TranslationJob>(
-              settings,
-              message.path,
-              message.init,
-            );
-            if (res.ok && res.data && typeof res.data.translated_lines === 'number') {
-              await transcriptCache.noteTranslationProgress(epId, res.data.translated_lines);
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'POST' && isBulkWordStatus) {
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall(settings, message.path, message.init);
-            if (res.ok) {
-              const body = message.init?.json as
-                | { word_ids?: number[]; status?: WordStatus }
-                | undefined;
-              if (Array.isArray(body?.word_ids) && body.status) {
-                await transcriptCache.updateWordStatuses(body.word_ids, body.status);
-              }
-            }
-            return res;
-          })();
-        }
-
-        if (method === 'POST' && isCreateCard) {
-          return (async () => {
-            const settings = await getSettings();
-            const res = await executeApiCall(settings, message.path, message.init);
-            if (res.ok) {
-              const body = message.init?.json as { word_id?: number } | undefined;
-              if (typeof body?.word_id === 'number' && Number.isInteger(body.word_id)) {
-                await transcriptCache.updateWordStatus(body.word_id, 'learning');
-              }
-            }
-            return res;
-          })();
-        }
-
-        return getSettings().then((settings) =>
-          executeApiCall(settings, message.path, message.init),
-        );
-      }
-
-      if (isUploadSubtitleMessage(message)) {
-        return getSettings().then((settings) => executeSubtitleUpload(settings, message));
-      }
-
-      if (isUploadMediaMessage(message)) {
-        return getSettings().then((settings) => executeMediaUpload(settings, message));
-      }
-
-      if (isSyncEpisodeMessage(message)) {
-        return (async () => {
-          const settings = await getSettings();
-          const res = await executeSyncEpisode(settings, message);
-          if (res.ok && res.data?.applied) {
-            await transcriptCache.updateEpisodeSync(
-              message.episodeId,
-              res.data.sub_offset_ms,
-              res.data.sync_points ?? [],
-            );
-            void broadcastEpisodeSyncUpdated(
-              message.episodeId,
-              res.data.sub_offset_ms,
-              res.data.sync_points ?? [],
-            );
-          }
-          return res;
-        })();
-      }
-
-      if (isAnkiPushCardMessage(message)) {
-        return (async (): Promise<AnkiPushCardResponse> => {
-          const settings = await getSettings();
-          if (!settings.ankiConnectEnabled) {
-            const queued = await ankiQueue.list();
-            return { status: 'disabled', queueLength: queued.length };
-          }
-          const res = await pushCardToAnki({
-            cardId: message.cardId,
-            settings,
-            fetchCardNote: (cardId, deck) =>
-              executeApiCall<AnkiNotePayload>(
-                settings,
-                `/cards/${cardId}/anki-note?${new URLSearchParams({ deck }).toString()}`,
-              ),
-            fetchAnkiModel: () => executeApiCall<AnkiModel>(settings, '/anki/model'),
-          });
-          if (res.status === 'queued') {
-            const queueLength = await ankiQueue.enqueue(message.cardId, res.message);
-            return { ...res, queueLength };
-          }
-          if (res.status === 'pushed' || res.status === 'duplicate') {
-            await ankiQueue.remove(message.cardId);
-            // Anki is confirmed running — drain any previously queued cards in the background
-            void flushAnkiQueueNow();
-          }
-          const queued = await ankiQueue.list();
-          return { ...res, queueLength: queued.length };
-        })();
-      }
-
-      if (isAnkiFlushQueueMessage(message)) {
-        return flushAnkiQueueNow();
-      }
-
-      if (isAnkiTestMessage(message)) {
-        return (async (): Promise<AnkiTestResponse> => {
-          const settings = await getSettings();
-          const url = message.url?.trim() || settings.ankiConnectUrl;
-          const [status, queued] = await Promise.all([testAnkiConnect(url), ankiQueue.list()]);
-          return { ...status, queueLength: queued.length };
-        })();
-      }
-
-      if (isAnkiImportDeckMessage(message)) {
-        return (async () => {
-          const settings = await getSettings();
-          return importDeckFromAnkiConnect({
-            ankiUrl: settings.ankiConnectUrl,
-            deck: message.deck,
-            fieldName: message.fieldName,
-            matureDays: message.matureDays ?? 21,
-            dryRun: message.dryRun,
-            sendChunk: (payload) =>
-              executeApiCall<ImportReport>(settings, '/import/anki/cards', {
-                method: 'POST',
-                json: payload,
-              }),
-          });
-        })();
-      }
-
-      if (isCaptureVisibleTabMessage(message)) {
-        return (async (): Promise<CaptureVisibleTabResponse> => {
-          try {
-            const dataUrl = await browser.tabs.captureVisibleTab(sender.tab?.windowId, {
-              format: 'png',
-            });
-            return { ok: true, dataUrl };
-          } catch (err) {
-            return {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            };
-          }
-        })();
-      }
-
-      if (isGetTabStateMessage(message)) {
-        const tabId = message.tabId ?? sender.tab?.id ?? null;
-        const pageUrl = message.pageUrl ?? sender.tab?.url ?? '';
-        return (async () => {
-          const state = await resolveTabState(tabId, pageUrl);
-          if (tabId !== null && sender.tab?.id === tabId && pageUrl) {
-            const { nextState, readiness } = advanceTabTitleWatch({
-              prevState: tabStateStore.getTabTitleWatch(tabId),
-              pageUrl,
-              tabTitle: sender.tab?.title ?? '',
-              tabStatus: sender.tab?.status,
-              urlChanged: false,
-              titleChanged: false,
-              nowMs: Date.now(),
-            });
-            tabStateStore.setTabTitleWatch(tabId, nextState);
-            tabStateStore.setLastTabPattern(tabId, state.pattern);
-
-            // Opportunistically trigger auto-attach when a content script boots on an unattached tab
-            // (handles worker restarts or already-loaded pages when the extension reloads).
-            if (state.episodeId === null && readiness === 'ready') {
-              void runAutoAttachForTab(tabId, pageUrl, sender.tab?.title ?? '');
-            }
-          }
-          return state;
-        })();
-      }
-
-      if (isSetTabStateMessage(message)) {
-        return (async () => {
-          await tabStateStore.ensureHydrated();
-          const settings = await getSettings();
-          const pattern = normalizePageUrlPattern(message.pageUrl);
-          tabStateStore.deletePendingNotice(message.tabId);
-
-          if (message.episodeId !== null) {
-            await rememberEpisodeMappings(message.pageUrl, message.episodeId, message.animeId);
-          } else {
-            const detached = removeMappingsForDetach(
-              message.pageUrl,
-              settings.urlMappings,
-              settings.animeMappings,
-            );
-            if (detached.changed) {
-              await saveSettings({
-                urlMappings: detached.urlMappings,
-                animeMappings: detached.animeMappings,
-              });
-            }
-          }
-
-          tabStateStore.setTabOverride(message.tabId, {
-            pattern,
-            episodeId: message.episodeId,
-            enabled: message.enabled && message.episodeId !== null,
-          });
-          tabStateStore.setLastTabPattern(message.tabId, pattern);
-
-          // Seed the tab's title watch so a subsequent SPA next-episode transition knows this page's title.
-          const currentTab = await browser.tabs.get(message.tabId).catch(() => null);
-          if (currentTab?.title) {
-            const { nextState } = advanceTabTitleWatch({
-              prevState: tabStateStore.getTabTitleWatch(message.tabId),
-              pageUrl: message.pageUrl,
-              tabTitle: currentTab.title,
-              tabStatus: currentTab.status,
-              urlChanged: false,
-              titleChanged: false,
-              nowMs: Date.now(),
-            });
-            tabStateStore.setTabTitleWatch(message.tabId, nextState);
-          }
-
-          await tabStateStore.flush();
-
-          const state: TabEpisodeState = {
-            tabId: message.tabId,
-            pageUrl: message.pageUrl,
-            pattern,
-            episodeId: message.episodeId,
-            enabled: message.enabled && message.episodeId !== null,
-          };
-
-          await notifyTabState(message.tabId, state);
-          return state;
-        })();
-      }
-
-      if (isTriggerAutoAttachMessage(message)) {
-        return (async () => {
-          await tabStateStore.ensureHydrated();
-          const { nextState, readiness } = advanceTabTitleWatch({
-            prevState: tabStateStore.getTabTitleWatch(message.tabId),
-            pageUrl: message.pageUrl,
-            tabTitle: message.pageTitle,
-            tabStatus: 'complete',
-            urlChanged: false,
-            titleChanged: false,
-            nowMs: Date.now(),
-          });
-          tabStateStore.setTabTitleWatch(message.tabId, nextState);
-          if (readiness !== 'ready') {
-            return { status: 'skipped' } satisfies TriggerAutoAttachResponse;
-          }
-          return runAutoAttachForTab(message.tabId, message.pageUrl, message.pageTitle, false);
-        })();
-      }
-
-      if (isOpenPopupSearchMessage(message)) {
-        return (async (): Promise<OpenPopupSearchResponse> => {
-          await tabStateStore.ensureHydrated();
-          const tabId = sender.tab?.id;
-          if (typeof tabId === 'number') {
-            tabStateStore.setManualSearchTab(tabId, Date.now());
-            await tabStateStore.flush();
-          }
-          const ok = await tryOpenActionPopup();
-          return { ok };
-        })();
-      }
-
-      if (isConsumeManualSearchFlagMessage(message)) {
-        return (async () => {
-          await tabStateStore.ensureHydrated();
-          const openManualSearch = tabStateStore.consumeManualSearchTab(message.tabId);
-          return { openManualSearch };
-        })();
-      }
-
-      if (isConsumeAutoAttachNoticeMessage(message)) {
-        return (async () => {
-          await tabStateStore.ensureHydrated();
-          const tabId = sender.tab?.id;
-          if (typeof tabId === 'number') {
-            const entry = tabStateStore.getPendingNotice(tabId);
-            if (entry && entry.notice.id === message.noticeId) {
-              tabStateStore.deletePendingNotice(tabId);
-            }
-          }
-          return { ok: true };
-        })();
-      }
-
       if (isStartNativeUpdateMessage(message)) {
         return (async (): Promise<NativeUpdateStateResponse> => {
           const settings = await getSettings();
@@ -969,56 +545,51 @@ export default defineBackground(() => {
         } satisfies NativeUpdateStateResponse);
       }
 
-      if (isClaimUnconfiguredHintMessage(message)) {
-        return (async (): Promise<ClaimUnconfiguredHintResponse> => {
-          const settings = await getSettings();
-          const show = await unconfiguredHintTracker.claimIfEligible(settings.serverUrl);
-          return { show };
-        })();
-      }
-
-      if (isOpenSetupPopupMessage(message)) {
-        return (async (): Promise<OpenSetupPopupResponse> => {
-          if (await tryOpenActionPopup()) {
-            return { ok: true, opened: 'popup' };
-          }
-          if (await tryOpenOptionsPage()) {
-            return { ok: true, opened: 'options' };
-          }
-          return { ok: false, opened: 'none' };
-        })();
-      }
-
-      if (isClaimAudioUnavailableHintMessage(message)) {
-        return (async (): Promise<ClaimAudioUnavailableHintResponse> => {
-          const show = await audioUnavailableHintTracker.claimForHost(message.host);
-          return { show };
-        })();
-      }
-
-      if (isRecordSyncAttemptMessage(message)) {
-        return (async () => {
-          await autoSyncStatusStore.set(message.record);
+      return dispatchBackgroundMessage(message, sender, {
+        getSettings,
+        saveSettings,
+        executeApiCall,
+        executeSubtitleUpload,
+        executeMediaUpload,
+        executeSyncEpisode,
+        transcriptCache,
+        tabStateStore,
+        ankiQueue,
+        pushCardToAnki,
+        flushAnkiQueueNow,
+        testAnkiConnect,
+        importDeckFromAnkiConnect: (params) =>
+          importDeckFromAnkiConnect({
+            ...params,
+            sendChunk: (payload) =>
+              params.sendChunk(payload) as ReturnType<
+                Parameters<typeof importDeckFromAnkiConnect>[0]['sendChunk']
+              >,
+          }),
+        captureVisibleTab: (windowId) =>
+          browser.tabs.captureVisibleTab(windowId, { format: 'png' }),
+        getTabInfo: (tabId) => browser.tabs.get(tabId).catch(() => null),
+        resolveTabState,
+        rememberEpisodeMappings,
+        notifyTabState,
+        runAutoAttachForTab,
+        broadcastEpisodeSyncUpdated: (epId, offsetMs, syncPts) => {
+          void broadcastEpisodeSyncUpdated(epId, offsetMs, syncPts);
+        },
+        tryOpenActionPopup,
+        tryOpenOptionsPage,
+        claimUnconfiguredHint: (serverUrl) => unconfiguredHintTracker.claimIfEligible(serverUrl),
+        claimAudioUnavailableHint: (host) => audioUnavailableHintTracker.claimForHost(host),
+        recordSyncAttempt: (record) => autoSyncStatusStore.set(record),
+        getSyncAttempt: (episodeId) => autoSyncStatusStore.get(episodeId),
+        broadcastSyncAttemptUpdated: async (msg) => {
           try {
-            await browser.runtime.sendMessage({
-              type: 'SENSEI_SYNC_ATTEMPT_UPDATED',
-              record: message.record,
-            } satisfies SyncAttemptUpdatedMessage);
+            await browser.runtime.sendMessage(msg);
           } catch {
             // Popup is closed or no extension page is listening
           }
-          return { ok: true };
-        })();
-      }
-
-      if (isGetSyncAttemptMessage(message)) {
-        return (async (): Promise<GetSyncAttemptResponse> => {
-          const record = await autoSyncStatusStore.get(message.episodeId);
-          return { record };
-        })();
-      }
-
-      return undefined;
+        },
+      });
     },
   );
 });
