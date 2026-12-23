@@ -1,4 +1,5 @@
 import type { EpisodeOut, JimakuEntry, JimakuFile } from '../api/client';
+import { formatByteSize } from './format';
 
 export function suggestNextEpisodeNumber(
   entry: Pick<JimakuEntry, 'name' | 'english_name' | 'japanese_name'>,
@@ -69,10 +70,7 @@ export function describeJimakuFileWarning(
 }
 
 export function formatJimakuFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return formatByteSize(bytes, { includeGb: false, roundBytes: false });
 }
 
 export function formatJimakuError(status: number | undefined, detail?: string): string {

@@ -1,4 +1,5 @@
 import type { LineOut, MediaOut } from '../api/client';
+import { pickPrimaryAndSecondaryGlosses } from './format';
 import { type GlossLanguage, resolveApiBaseUrl } from './settings';
 
 export type ReviewRating = 1 | 2 | 3 | 4;
@@ -117,27 +118,7 @@ export function formatReviewSentenceTranslation(
   glossLang: GlossLanguage,
 ): ReviewSentenceTranslation | null {
   if (!line) return null;
-  const en = line.translation_en?.trim() ?? '';
-  const de = line.translation_de?.trim() ?? '';
-  if (!en && !de) return null;
-
-  if (glossLang === 'ger') {
-    if (de) {
-      return {
-        primary: { lang: 'DE', text: de },
-        secondary: en && en !== de ? { lang: 'EN', text: en } : null,
-      };
-    }
-    return { primary: { lang: 'EN', text: en }, secondary: null };
-  }
-
-  if (en) {
-    return {
-      primary: { lang: 'EN', text: en },
-      secondary: de && de !== en ? { lang: 'DE', text: de } : null,
-    };
-  }
-  return { primary: { lang: 'DE', text: de }, secondary: null };
+  return pickPrimaryAndSecondaryGlosses(line.translation_en, line.translation_de, glossLang);
 }
 
 export type ReviewHotkeyResult =
