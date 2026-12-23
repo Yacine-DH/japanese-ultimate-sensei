@@ -281,7 +281,7 @@ export function findPlayerLineToReplay(
 ): LineOut | null {
   const active = findActivePlayerLines(lines, videoMs, subOffsetMs);
   if (active.length > 0) {
-    return active[active.length - 1] ?? null;
+    return active[0] ?? null;
   }
   const subTimeMs = videoMs - subOffsetMs;
   let lastEnded: LineOut | null = null;

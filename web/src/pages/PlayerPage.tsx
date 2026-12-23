@@ -1,4 +1,4 @@
-import { type DragEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -12,6 +12,9 @@ import {
 } from '../api/client';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { MissedWordsPanel } from '../components/MissedWordsPanel';
+import { PlayerOverlay, type PlayerTranslationMode } from '../components/player/PlayerOverlay';
+import { PlayerTranscriptSidebar } from '../components/player/PlayerTranscriptSidebar';
+import { PlayerWordPopup } from '../components/player/PlayerWordPopup';
 import { TranscribePanel } from '../components/TranscribePanel';
 import {
   applyPlayerOffsetToActiveStretch,
@@ -29,10 +32,8 @@ import {
   PLAYER_OFFSET_STEP_MS,
   PLAYER_SLOW_REPLAY_RATE,
   PlayerWatchAccumulator,
-  rankPlayerHighlightIndices,
   recordLocalLineMedia,
   resolvePlayerOffsetAt,
-  resolvePlayerOffsetForLine,
   resolveRouteEpisodeSelection,
   savePlayerCaptureClip,
   shouldAutoPauseAfterLine,
@@ -40,43 +41,11 @@ import {
 import { type GlossLanguage, loadWebSettings } from '../lib/settings';
 import {
   formatTimestampMs,
-  getTranscriptLineRomaji,
-  isTokenLookupable,
   pickEntrySenses,
-  shouldShowFurigana,
   updateWordStatusInTranscript,
 } from '../lib/transcript';
 
-type TranslationMode = 'off' | 'en' | 'de';
-
-const PlayerTranscriptRow = memo(function PlayerTranscriptRow({
-  line,
-  isActive,
-  lineOffsetMs,
-  onSeek,
-}: {
-  line: LineOut;
-  isActive: boolean;
-  lineOffsetMs: number;
-  onSeek: (line: LineOut, offsetMs: number) => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => onSeek(line, lineOffsetMs)}
-      className={`w-full text-left rounded-lg px-2.5 py-2 text-xs transition cursor-pointer ${
-        isActive
-          ? 'bg-sun/40 border border-torii/70 text-torii-ink'
-          : 'bg-field border border-transparent hover:bg-chip text-ink-2'
-      }`}
-    >
-      <div className="font-mono text-[10px] text-faint">
-        {formatTimestampMs(Math.max(0, line.start_ms + lineOffsetMs))}
-      </div>
-      <div className="mt-0.5 leading-snug">{line.text}</div>
-    </button>
-  );
-});
+type TranslationMode = PlayerTranslationMode;
 
 export function PlayerPage() {
   const { id } = useParams<{ id?: string }>();
@@ -991,163 +960,32 @@ export function PlayerPage() {
 
               {/* Hover/Click Dictionary Popup */}
               {popupToken && (
-                <div className="absolute bottom-32 left-1/2 -translate-x-1/2 z-30 w-[min(360px,92%)] bg-slate-950/95 border border-slate-700 rounded-xl p-3.5 shadow-2xl text-left">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <span className="text-lg font-bold text-slate-50">{popupToken.lemma}</span>
-                      {popupToken.lemma_reading && popupToken.lemma_reading !== popupToken.lemma && (
-                        <span className="ml-2 text-xs text-sky-300">
-                          {popupToken.lemma_reading}
-                        </span>
-                      )}
-                      <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                        {popupToken.is_proper_noun ? `${popupToken.pos} · Name` : popupToken.pos}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={closeTokenPopup}
-                      className="text-xs text-slate-400 hover:text-slate-100 px-1.5 py-0.5 rounded bg-slate-900"
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  <div className="mt-2 text-xs text-slate-200 space-y-1 max-h-28 overflow-y-auto">
-                    {lookupQuery.isLoading ? (
-                      <div className="text-slate-400">Looking up…</div>
-                    ) : pickedSenses && pickedSenses.senses.length > 0 ? (
-                      <ol className="list-decimal list-inside space-y-0.5">
-                        {pickedSenses.senses.slice(0, 4).map((s, idx) => (
-                          <li key={idx}>{s.glosses.join('; ')}</li>
-                        ))}
-                      </ol>
-                    ) : (
-                      <div className="text-slate-500">No dictionary entry found.</div>
-                    )}
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    {popupToken.word_id !== null && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            statusMutation.mutate({
-                              wordId: popupToken.word_id!,
-                              status: 'known',
-                            })
-                          }
-                          className="flex-1 px-2 py-1 rounded-md text-xs font-semibold border border-emerald-500/60 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
-                        >
-                          Known (K)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            statusMutation.mutate({
-                              wordId: popupToken.word_id!,
-                              status: 'ignored',
-                            })
-                          }
-                          className="flex-1 px-2 py-1 rounded-md text-xs font-semibold border border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700 cursor-pointer"
-                        >
-                          Ignore (I)
-                        </button>
-                        <button
-                          type="button"
-                          disabled={capturing}
-                          onClick={() => void handleSaveCardWithCapture(popupToken, popupLine)}
-                          className="flex-1 px-2 py-1 rounded-md text-xs font-semibold border border-sky-400/60 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30 disabled:opacity-50 cursor-pointer"
-                        >
-                          Save (S)
-                        </button>
-                      </>
-                    )}
-                    {llmConfigured && popupLine && (
-                      <button
-                        type="button"
-                        onClick={() => setExplainLine(popupLine)}
-                        className="px-2 py-1 rounded-md text-xs font-semibold border border-indigo-400/50 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25 cursor-pointer"
-                      >
-                        Explain (E)
-                      </button>
-                    )}
-                  </div>
-                </div>
+                <PlayerWordPopup
+                  token={popupToken}
+                  line={popupLine}
+                  isLoading={lookupQuery.isLoading}
+                  pickedSenses={pickedSenses}
+                  capturing={capturing}
+                  llmConfigured={llmConfigured}
+                  onClose={closeTokenPopup}
+                  onSetStatus={(wordId, status) => statusMutation.mutate({ wordId, status })}
+                  onSaveCard={(token, line) => {
+                    void handleSaveCardWithCapture(token, line);
+                  }}
+                  onExplainLine={(line) => setExplainLine(line)}
+                />
               )}
 
               {/* Interactive Subtitle Overlay */}
-              {activeLines.length > 0 && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-14 z-20 flex flex-col items-center px-4">
-                  <div className="pointer-events-auto max-w-[90%] rounded-xl bg-slate-950/85 px-4 py-2 text-center shadow-xl border border-slate-800/70 space-y-1.5">
-                    {activeLines.map((line) => {
-                      const highlighted = rankPlayerHighlightIndices(line.tokens, 3);
-                      const romajiText = showRomaji ? getTranscriptLineRomaji(line) : '';
-                      const showTrans =
-                        translationMode !== 'off' || revealedLineId === line.id;
-                      const transText = showTrans
-                        ? translationMode === 'de' || (translationMode === 'off' && glossLang === 'ger')
-                          ? (line.translation_de ?? line.translation_en)
-                          : (line.translation_en ?? line.translation_de)
-                        : null;
-
-                      return (
-                        <div key={line.id} className="space-y-0.5">
-                          <div className="text-xl sm:text-2xl leading-relaxed text-slate-50 font-medium">
-                            {line.tokens.map((tok, idx) => {
-                              const lookupable = isTokenLookupable(tok);
-                              const isHighlighted = highlighted.has(idx);
-                              const isLearning = !tok.is_proper_noun && tok.status === 'learning';
-                              return (
-                                <span
-                                  key={idx}
-                                  onClick={lookupable ? () => openTokenPopup(tok, line) : undefined}
-                                  onMouseEnter={
-                                    lookupable && pauseOnHover
-                                      ? () => openTokenPopup(tok, line)
-                                      : undefined
-                                  }
-                                  className={`inline-block px-0.5 rounded transition ${
-                                    lookupable ? 'cursor-pointer hover:bg-sky-400/25' : ''
-                                  } ${
-                                    isHighlighted
-                                      ? 'border-b-2 border-sky-400 text-sky-100'
-                                      : isLearning
-                                        ? 'border-b-2 border-dotted border-amber-400'
-                                        : ''
-                                  }`}
-                                >
-                                  {tok.furigana.length > 0
-                                    ? tok.furigana.map((seg, sIdx) =>
-                                        shouldShowFurigana(tok, seg.ruby) ? (
-                                          <ruby key={sIdx}>
-                                            {seg.text}
-                                            <rt className="text-[0.55em] text-slate-300">
-                                              {seg.ruby}
-                                            </rt>
-                                          </ruby>
-                                        ) : (
-                                          <span key={sIdx}>{seg.text}</span>
-                                        ),
-                                      )
-                                    : tok.surface}
-                                </span>
-                              );
-                            })}
-                          </div>
-                          {romajiText && (
-                            <div className="text-xs text-slate-400 tracking-wide">{romajiText}</div>
-                          )}
-                          {transText && (
-                            <div className="text-xs text-sky-200/90 italic">{transText}</div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+              <PlayerOverlay
+                activeLines={activeLines}
+                showRomaji={showRomaji}
+                glossLang={glossLang}
+                translationMode={translationMode}
+                revealedLineId={revealedLineId}
+                pauseOnHover={pauseOnHover}
+                onOpenTokenPopup={openTokenPopup}
+              />
             </div>
           )}
 
@@ -1337,25 +1175,13 @@ export function PlayerPage() {
 
         {/* Synced Transcript Sidebar */}
         {showTranscript && (
-          <aside className="card p-3 flex flex-col max-h-[76vh]">
-            <div className="flex items-center justify-between pb-2 mb-2 border-b border-line text-xs">
-              <span className="font-semibold text-ink">
-                Transcript ({lines.length} lines)
-              </span>
-              <span className="text-faint">Click line to seek</span>
-            </div>
-            <div className="overflow-y-auto space-y-1 flex-1 pr-1">
-              {lines.map((line) => (
-                <PlayerTranscriptRow
-                  key={line.id}
-                  line={line}
-                  isActive={activeIdSet.has(line.id)}
-                  lineOffsetMs={resolvePlayerOffsetForLine(line, subOffsetMs, syncPoints)}
-                  onSeek={handleSeekLine}
-                />
-              ))}
-            </div>
-          </aside>
+          <PlayerTranscriptSidebar
+            lines={lines}
+            activeIdSet={activeIdSet}
+            subOffsetMs={subOffsetMs}
+            syncPoints={syncPoints}
+            onSeek={handleSeekLine}
+          />
         )}
       </div>
     </div>
