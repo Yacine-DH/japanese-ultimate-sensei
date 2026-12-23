@@ -7,13 +7,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReviewCard } from '../src/api/client';
 import { ReviewPage } from '../src/pages/ReviewPage';
 
-function makeDueCard(cardId = 101, wordId = 55, lemma = '魔法'): ReviewCard {
+function makeDueCard(
+  cardId = 101,
+  wordId = 55,
+  lemma = '魔法',
+  reading = 'まほう',
+  sentence = '魔法を使う',
+  translationEn = 'Use magic',
+): ReviewCard {
   return {
     card: {
       id: cardId,
       word_id: wordId,
       line_id: 9,
-      sentence: '魔法を使う',
+      sentence,
       translation: null,
       due: '2026-12-23T00:00:00Z',
       stability: 1,
@@ -26,7 +33,7 @@ function makeDueCard(cardId = 101, wordId = 55, lemma = '魔法'): ReviewCard {
     word: {
       id: wordId,
       lemma,
-      reading: 'まほう',
+      reading,
       pos: '名詞',
       jmdict_id: 1,
       common: true,
@@ -39,18 +46,18 @@ function makeDueCard(cardId = 101, wordId = 55, lemma = '魔法'): ReviewCard {
       idx: 1,
       start_ms: 5_000,
       end_ms: 8_000,
-      text: '魔法を使う',
-      romaji: 'mahou o tsukau',
+      text: sentence,
+      romaji: 'romaji',
       tokens: [
         {
           surface: lemma,
           lemma,
-          reading: 'まほう',
-          lemma_reading: 'まほう',
-          romaji: 'mahou',
+          reading,
+          lemma_reading: reading,
+          romaji: 'romaji',
           pos: '名詞',
           pos_detail: [],
-          furigana: [{ text: lemma, ruby: 'まほう' }],
+          furigana: [{ text: lemma, ruby: reading }],
           is_content: true,
           is_proper_noun: false,
           word_id: wordId,
@@ -59,7 +66,7 @@ function makeDueCard(cardId = 101, wordId = 55, lemma = '魔法'): ReviewCard {
           zipf: 5.1,
         },
       ],
-      translation_en: 'Use magic',
+      translation_en: translationEn,
       translation_de: 'Magie benutzen',
     },
     gloss_en: 'magic',
@@ -126,6 +133,11 @@ describe('ReviewPage integration', () => {
 
   it('loads due cards, reveals and rates via hotkeys and clicks, and shows Session Complete', async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const ratedCardIds = new Set<number>();
+    const allCards = [
+      makeDueCard(101, 55, '魔法', 'まほう', '魔法を使う', 'Use magic'),
+      makeDueCard(102, 56, '勇者', 'ゆうしゃ', '勇者の旅', 'The hero travels'),
+    ];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -133,10 +145,11 @@ describe('ReviewPage integration', () => {
         const method = init?.method ?? 'GET';
         calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
         if (url.includes('/reviews/due')) {
+          const remaining = allCards.filter((c) => !ratedCardIds.has(c.card.id));
           return new Response(
             JSON.stringify({
-              cards: [makeDueCard(101, 55, '魔法'), makeDueCard(102, 56, '勇者')],
-              due_total: 2,
+              cards: remaining,
+              due_total: remaining.length,
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
@@ -146,6 +159,7 @@ describe('ReviewPage integration', () => {
             card_id: number;
             rating: number;
           };
+          ratedCardIds.add(parsed.card_id);
           return new Response(
             JSON.stringify({
               card_id: parsed.card_id,
@@ -157,10 +171,7 @@ describe('ReviewPage integration', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
-        return new Response(JSON.stringify({}), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response('Not Found', { status: 404 });
       }),
     );
 
@@ -200,7 +211,7 @@ describe('ReviewPage integration', () => {
       showBtn!.click();
     });
     await vi.waitFor(() => {
-      expect(container.textContent).toContain('Use magic');
+      expect(container.textContent).toContain('The hero travels');
     });
     const goodBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Good'),
@@ -212,6 +223,8 @@ describe('ReviewPage integration', () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain('Session Complete!');
     });
+    await flushEffects();
+    expect(container.textContent).toContain('Session Complete!');
 
     const reviewPosts = calls
       .filter((c) => c.method === 'POST' && c.url.endsWith('/reviews'))
