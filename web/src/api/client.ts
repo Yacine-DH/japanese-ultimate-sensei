@@ -147,6 +147,7 @@ export async function apiRequest<T>(
     formData?: FormData;
     settings?: Pick<WebSettings, 'serverUrl' | 'apiToken'>;
     fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
   },
 ): Promise<T> {
   const settings = options?.settings ?? loadWebSettings();
@@ -169,6 +170,7 @@ export async function apiRequest<T>(
     method: options?.method ?? 'GET',
     headers: buildAuthHeaders(settings, extraHeaders),
     body,
+    signal: options?.signal,
   });
 
   if (response.status === 204) {
@@ -319,8 +321,8 @@ export const apiClient = {
 
   getEpisodeLines: (id: number) => apiRequest<LineOut[]>(`/episodes/${id}/lines`),
 
-  getEpisodeUnderstanding: (id: number) =>
-    apiRequest<Understanding>(`/episodes/${id}/understanding`),
+  getEpisodeUnderstanding: (id: number, options?: { signal?: AbortSignal }) =>
+    apiRequest<Understanding>(`/episodes/${id}/understanding`, { signal: options?.signal }),
 
   getEpisodeMissedWords: (id: number, limit = 30, includeLearning = false) => {
     const qs = new URLSearchParams({
