@@ -79,6 +79,7 @@ describe('auto-sync module split & barrel exports', () => {
     class FakeRecorder {
       state: 'inactive' | 'recording' = 'inactive';
       mimeType = 'audio/webm';
+      stopCalls = 0;
       onstart: (() => void) | null = null;
       ondataavailable: ((ev: { data: Blob }) => void) | null = null;
       onstop: (() => void) | null = null;
@@ -92,6 +93,7 @@ describe('auto-sync module split & barrel exports', () => {
         this.onstart?.();
       }
       stop() {
+        this.stopCalls += 1;
         this.state = 'inactive';
         this.onstop?.();
       }
@@ -128,8 +130,12 @@ describe('auto-sync module split & barrel exports', () => {
 
     const result = await handle.promise;
     expect(result.ok).toBe(false);
-    expect(removeListenerSpy).toHaveBeenCalled();
-    expect(stopTrack).not.toHaveBeenCalledTimes(2);
+    if (!result.ok) {
+      expect(result.reason).toBe('recorder_error');
+    }
+    expect(removeListenerSpy).toHaveBeenCalledTimes(9);
+    expect(recorders[0]!.stopCalls).toBe(1);
+    expect(stopTrack).not.toHaveBeenCalled();
   });
 
   it('deduplicates unavailable hosts, tolerates storage failures, and caps scheduler tick steps', async () => {
