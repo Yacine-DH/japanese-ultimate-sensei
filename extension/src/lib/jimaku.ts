@@ -1,4 +1,5 @@
 import type { EpisodeOut, JimakuEntry, JimakuFile } from '../api/client';
+import { formatByteSize } from './format';
 
 export interface TitleGuess {
   query: string;
@@ -108,10 +109,7 @@ export function describeJimakuFileWarning(
 }
 
 export function formatJimakuFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return formatByteSize(bytes);
 }
 
 export function formatJimakuError(status: number, detail?: string): string {

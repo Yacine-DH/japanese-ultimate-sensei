@@ -881,7 +881,7 @@ describe('sync API proxy & episode offset cache (#99)', () => {
       created_at: '2026-11-22T00:00:00Z',
     });
 
-    await cache.updateEpisodeOffset(9, 3140);
+    await cache.updateEpisodeSync(9, 3140);
     const epRes = await cache.getEpisode(9, async () => {
       throw new Error('should hit cache');
     });
