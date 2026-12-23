@@ -7,8 +7,6 @@ import {
   isNativeUpdateStateChangedMessage,
   isSyncAttemptUpdatedMessage,
   isTabStateChangedMessage,
-  type JimakuEntry,
-  type JimakuFile,
   type LLMStatus,
   type OpenMissedPanelMessage,
   type StartAutoSyncMessage,
@@ -27,15 +25,9 @@ import {
   formatSyncSummary,
 } from '../../src/lib/auto-sync';
 import { formatBinding, HOTKEY_ACTIONS, HOTKEY_LABELS } from '../../src/lib/hotkeys';
-import {
-  describeJimakuFileWarning,
-  findNextImportableFile,
-  formatJimakuError,
-  formatJimakuFileSize,
-  isJimakuFileDimmed,
-  pickDefaultJimakuFile,
-  suggestNextEpisodeNumber,
-} from '../../src/lib/jimaku';
+import { formatJimakuError } from '../../src/lib/jimaku';
+import { createJimakuPanel } from '../../src/popup/jimaku-panel';
+import { mountUploadPanel } from '../../src/popup/upload-panel';
 import { getKeyboardLayoutMap } from '../../src/lib/keyboard-layout';
 import { formatTranslationProgress } from '../../src/lib/llm';
 import {
@@ -183,9 +175,6 @@ let currentSetupCommand = '';
 let isUpdatingExtension = false;
 let backgroundUpdateState: PopupUpdateUiState | null = null;
 let updatePollTimer: ReturnType<typeof setInterval> | null = null;
-let jimakuSelectedEntry: JimakuEntry | null = null;
-let jimakuFiles: JimakuFile[] = [];
-let jimakuSelectedFileName = '';
 let guessedEpFromTab: number | null = null;
 let updateCheckSeq = 0;
 let currentLlmStatus: LLMStatus | null = null;
@@ -197,6 +186,50 @@ let lastSyncAttemptRecord: AutoSyncAttemptRecord | null = null;
 let syncAttemptFetchSeq = 0;
 
 const TRANSLATION_POLL_INTERVAL_MS = 3000;
+
+const jimakuPanel = createJimakuPanel(
+  {
+    details: jimakuDetails,
+    searchForm: jimakuSearchForm,
+    queryInput: jimakuQuery,
+    entriesEl: jimakuEntriesEl,
+    filesSection: jimakuFilesSection,
+    epNumInput: jimakuEpNum,
+    refetchFilesBtn: jimakuRefetchFilesBtn,
+    filesEl: jimakuFilesEl,
+    importBtn: jimakuImportBtn,
+    statusEl: jimakuStatus,
+  },
+  {
+    searchJimaku: (query) => api.searchJimaku(query),
+    listJimakuFiles: (entryId, episodeNumber) => api.listJimakuFiles(entryId, episodeNumber),
+    importFromJimaku: (payload) => api.importFromJimaku(payload),
+    getAllEpisodes: () => allEpisodes,
+    getGuessedEpisodeNumber: () => guessedEpFromTab,
+    onEpisodeImported: async (episode) => {
+      upsertEpisode(episode);
+      await applyTabSelection(episode.id, true, episode.anime_id);
+    },
+  },
+);
+jimakuPanel.mount();
+
+mountUploadPanel(
+  {
+    form: uploadForm,
+    animeInput: uploadAnime,
+    epNumInput: uploadEpNum,
+    fileInput: uploadFile,
+    statusEl: uploadStatus,
+  },
+  {
+    uploadSubtitle: (payload) => api.uploadSubtitle(payload),
+    onEpisodeUploaded: async (episode) => {
+      upsertEpisode(episode);
+      await applyTabSelection(episode.id, true, episode.anime_id);
+    },
+  },
+);
 
 popupVersionEl.textContent = formatPopupFooterVersion(getExtensionVersion(), getBuildCommit());
 
@@ -370,11 +403,7 @@ function showAutoSuggestMatch(result: AutoImportOut): void {
 function openManualJimakuSearch(statusMessage?: string): void {
   autoSuggestSeq += 1;
   hideAutoSuggestCard();
-  jimakuDetails.open = true;
-  if (statusMessage) {
-    jimakuStatus.textContent = statusMessage;
-  }
-  jimakuQuery.focus();
+  jimakuPanel.openManualSearch(statusMessage);
 }
 
 function upsertEpisode(ep: EpisodeOut): void {
@@ -705,12 +734,7 @@ async function refreshPopup(): Promise<void> {
 
   const pageInfo = resolvePageEpisodeInfo(activeTabUrl, activeTabTitle);
   guessedEpFromTab = pageInfo.episodeNumber;
-  if (!jimakuQuery.value && pageInfo.titleQuery) {
-    jimakuQuery.value = pageInfo.titleQuery;
-  }
-  if (!jimakuEpNum.value && guessedEpFromTab !== null) {
-    jimakuEpNum.value = String(guessedEpFromTab);
-  }
+  jimakuPanel.seedQueryAndEpisode(pageInfo.titleQuery, guessedEpFromTab);
 
   const [tabState, forcedManualSearch, bgUpdateRes] = await Promise.all([
     api.getTabState(activeTabId ?? undefined, activeTabUrl),
@@ -948,36 +972,7 @@ applySuggestBtn.addEventListener('click', async () => {
   await applyTabSelection(ep.id, true, ep.anime_id);
 });
 
-uploadForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const file = uploadFile.files?.[0];
-  if (!file) return;
 
-  uploadStatus.textContent = 'Uploading & tokenizing...';
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  const contentBase64 = btoa(binary);
-
-  const res = await api.uploadSubtitle({
-    filename: file.name,
-    contentBase64,
-    animeTitle: uploadAnime.value.trim(),
-    episodeNumber: uploadEpNum.value ? Number(uploadEpNum.value) : null,
-  });
-
-  if (res.ok && res.data) {
-    uploadStatus.textContent = `Uploaded (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known)`;
-    upsertEpisode(res.data);
-    await applyTabSelection(res.data.id, true, res.data.anime_id);
-    uploadForm.reset();
-  } else {
-    uploadStatus.textContent = `Error: ${res.error ?? 'Upload failed'}`;
-  }
-});
 
 primeEpisodeBtn.addEventListener('click', () => {
   if (attachedEpisodeId === null) return;
@@ -1045,199 +1040,7 @@ autoSyncBtn.addEventListener('click', async () => {
   }
 });
 
-// ---- Jimaku.cc subtitle search & 1-click import (#60) ----
-function renderJimakuFiles(): void {
-  jimakuFilesEl.innerHTML = '';
-  jimakuImportBtn.disabled = !jimakuSelectedFileName;
 
-  for (const file of jimakuFiles) {
-    const warning = describeJimakuFileWarning(file);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    const classes = ['jimaku-item'];
-    if (!file.supported) {
-      classes.push('disabled');
-      btn.disabled = true;
-    } else if (isJimakuFileDimmed(file)) {
-      classes.push('dimmed');
-    }
-    if (jimakuSelectedFileName === file.name) {
-      classes.push('active');
-    }
-    btn.className = classes.join(' ');
-    if (warning) {
-      btn.title = warning;
-    }
-
-    const nameEl = document.createElement('div');
-    nameEl.textContent = file.name;
-    nameEl.style.wordBreak = 'break-all';
-    btn.appendChild(nameEl);
-
-    const tags = document.createElement('div');
-    tags.className = 'jimaku-tags';
-    if (file.recommended) {
-      const t = document.createElement('span');
-      t.className = 'tag rec';
-      t.textContent = 'Recommended';
-      tags.appendChild(t);
-    }
-    if (file.web_source) {
-      const t = document.createElement('span');
-      t.className = 'tag web';
-      t.textContent = 'Web';
-      tags.appendChild(t);
-    }
-    if (file.dual_language) {
-      const t = document.createElement('span');
-      t.className = 'tag warn';
-      t.textContent = 'JP+EN';
-      t.title = 'Contains non-Japanese lines';
-      tags.appendChild(t);
-    }
-    const fmt = document.createElement('span');
-    fmt.className = 'tag';
-    fmt.textContent = `${file.format.toUpperCase()} · ${formatJimakuFileSize(file.size)}`;
-    tags.appendChild(fmt);
-    if (!file.supported) {
-      const w = document.createElement('span');
-      w.className = 'tag warn';
-      w.textContent = 'Unsupported';
-      tags.appendChild(w);
-    } else if (file.multi_episode) {
-      const w = document.createElement('span');
-      w.className = 'tag warn';
-      w.textContent = 'Multi-ep';
-      tags.appendChild(w);
-    }
-    btn.appendChild(tags);
-
-    btn.addEventListener('click', () => {
-      if (!file.supported) return;
-      jimakuSelectedFileName = file.name;
-      renderJimakuFiles();
-    });
-    jimakuFilesEl.appendChild(btn);
-  }
-}
-
-async function fetchJimakuFilesForSelected(): Promise<void> {
-  if (!jimakuSelectedEntry) return;
-  const epVal = jimakuEpNum.value.trim() ? Number(jimakuEpNum.value) : null;
-  jimakuStatus.textContent = 'Loading subtitle files...';
-  jimakuFilesEl.innerHTML = '';
-  jimakuImportBtn.disabled = true;
-
-  const res = await api.listJimakuFiles(
-    jimakuSelectedEntry.id,
-    epVal !== null && Number.isFinite(epVal) ? epVal : null,
-  );
-  if (!res.ok || !res.data) {
-    jimakuStatus.textContent = formatJimakuError(res.status, res.error);
-    return;
-  }
-
-  jimakuFiles = res.data;
-  const def = pickDefaultJimakuFile(jimakuFiles);
-  jimakuSelectedFileName = def?.name ?? '';
-  renderJimakuFiles();
-  jimakuStatus.textContent =
-    jimakuFiles.length > 0
-      ? `${jimakuFiles.length} file(s) found.`
-      : 'No files for this episode number (clear Ep # to see all).';
-}
-
-jimakuSearchForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const q = jimakuQuery.value.trim();
-  if (!q) return;
-  jimakuStatus.textContent = 'Searching jimaku.cc...';
-  jimakuEntriesEl.innerHTML = '';
-  jimakuFilesSection.style.display = 'none';
-  jimakuSelectedEntry = null;
-  jimakuFiles = [];
-  jimakuSelectedFileName = '';
-
-  const res = await api.searchJimaku(q);
-  if (!res.ok || !res.data) {
-    jimakuStatus.textContent = formatJimakuError(res.status, res.error);
-    return;
-  }
-  if (res.data.length === 0) {
-    jimakuStatus.textContent = 'No matching anime found on jimaku.cc.';
-    return;
-  }
-
-  jimakuStatus.textContent = `Found ${res.data.length} anime — pick one:`;
-  for (const entry of res.data) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'jimaku-item';
-
-    const title = document.createElement('div');
-    title.style.fontWeight = '600';
-    title.textContent = entry.english_name || entry.name;
-    btn.appendChild(title);
-
-    const subText = [entry.japanese_name, entry.english_name ? entry.name : null]
-      .filter(Boolean)
-      .join(' · ');
-    if (subText) {
-      const sub = document.createElement('div');
-      sub.className = 'jimaku-sub';
-      sub.textContent = subText;
-      btn.appendChild(sub);
-    }
-
-    btn.addEventListener('click', () => {
-      jimakuSelectedEntry = entry;
-      for (const child of Array.from(jimakuEntriesEl.children)) {
-        child.classList.remove('active');
-      }
-      btn.classList.add('active');
-      jimakuFilesSection.style.display = 'block';
-      const epNum =
-        guessedEpFromTab ?? suggestNextEpisodeNumber(entry, allEpisodes);
-      jimakuEpNum.value = String(epNum);
-      void fetchJimakuFilesForSelected();
-    });
-    jimakuEntriesEl.appendChild(btn);
-  }
-});
-
-jimakuRefetchFilesBtn.addEventListener('click', () => {
-  void fetchJimakuFilesForSelected();
-});
-
-jimakuImportBtn.addEventListener('click', async () => {
-  if (!jimakuSelectedEntry || !jimakuSelectedFileName) return;
-  jimakuImportBtn.disabled = true;
-  jimakuStatus.textContent = 'Downloading & tokenizing...';
-  const epVal = jimakuEpNum.value.trim() ? Number(jimakuEpNum.value) : null;
-
-  const res = await api.importFromJimaku({
-    entry_id: jimakuSelectedEntry.id,
-    file_name: jimakuSelectedFileName,
-    episode_number: epVal !== null && Number.isFinite(epVal) ? epVal : null,
-  });
-
-  if (res.ok && res.data) {
-    jimakuStatus.textContent = `Imported & attached (${res.data.line_count} lines, ${res.data.understanding.token_pct}% known).`;
-    upsertEpisode(res.data);
-    await applyTabSelection(res.data.id, true, res.data.anime_id);
-    jimakuDetails.open = false;
-  } else {
-    jimakuStatus.textContent = formatJimakuError(res.status, res.error);
-    if (res.status === 422) {
-      const next = findNextImportableFile(jimakuFiles, jimakuSelectedFileName);
-      if (next) {
-        jimakuSelectedFileName = next.name;
-        renderJimakuFiles();
-      }
-    }
-    jimakuImportBtn.disabled = !jimakuSelectedFileName;
-  }
-});
 
 openOptionsBtn.addEventListener('click', () => {
   void browser.runtime.openOptionsPage();

@@ -1,0 +1,245 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+:root {
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: #0f172a;
+  color: #f8fafc;
+  overflow-x: hidden;
+}
+body {
+  padding: 20px 14px 32px;
+  display: flex;
+  justify-content: center;
+}
+.options-layout {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+@media (min-width: 960px) {
+  body {
+    padding: 32px 24px;
+  }
+  .options-layout {
+    max-width: 1040px;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+}
+.options-col {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.card {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 0;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.35);
+  overflow-wrap: break-word;
+}
+h1 {
+  margin: 0 0 6px;
+  font-size: 1.3rem;
+}
+h2 {
+  margin: 0 0 6px;
+  font-size: 1.1rem;
+}
+p.sub {
+  margin: 0 0 18px;
+  color: #94a3b8;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+.field {
+  margin-bottom: 15px;
+}
+label {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: #e2e8f0;
+}
+input[type='text'],
+input[type='password'],
+input[type='number'],
+select {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #475569;
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 0.925rem;
+}
+.checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.checkbox-row input {
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}
+button {
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: none;
+  font-weight: 600;
+  cursor: pointer;
+  font-size: 0.875rem;
+  max-width: 100%;
+}
+button.primary {
+  background: #38bdf8;
+  color: #0f172a;
+}
+button.secondary {
+  background: #334155;
+  color: #f8fafc;
+}
+.status {
+  margin-top: 14px;
+  font-size: 0.85rem;
+  padding: 10px 12px;
+  border-radius: 8px;
+  display: none;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.status.ok {
+  display: block;
+  background: rgba(34, 197, 94, 0.15);
+  border: 1px solid #22c55e;
+  color: #86efac;
+}
+.status.err {
+  display: block;
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid #ef4444;
+  color: #fca5a5;
+}
+.hotkey-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid #334155;
+  font-size: 0.875rem;
+}
+.hotkey-row:last-child {
+  border-bottom: none;
+}
+.hotkey-row span {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.hotkey-row button {
+  min-width: 96px;
+  font-family: ui-monospace, monospace;
+  background: #0f172a;
+  color: #7dd3fc;
+  border: 1px solid #475569;
+  justify-self: end;
+}
+.hotkey-row button.recording {
+  border-color: #f59e0b;
+  color: #fbbf24;
+}
+.hotkey-row button.conflict {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+.version-line {
+  margin: 0;
+  font-size: 0.78rem;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.updater-footer {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.updater-footer button {
+  padding: 6px 11px;
+  font-size: 0.78rem;
+}
+.updater-detail-line {
+  margin: 2px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.updater-install-box {
+  margin-top: 10px;
+}
+.updater-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.updater-cmd {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.76rem;
+  color: #e2e8f0;
+  background: #0f172a;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  padding: 7px 9px;
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+}
+@media (max-width: 420px) {
+  .card {
+    padding: 16px;
+  }
+  .hotkey-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .hotkey-row button {
+    justify-self: start;
+    width: 100%;
+  }
+}
