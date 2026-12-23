@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -11,6 +11,7 @@ import {
 import { MarkdownContent } from '../components/MarkdownContent';
 import { MissedWordsPanel } from '../components/MissedWordsPanel';
 import { PreWatchPrimer } from '../components/PreWatchPrimer';
+import { shouldApplyRequestResult } from '../lib/hooks';
 import { shouldOpenPrepFromSearchParams } from '../lib/priming';
 import {
   computeTranslationProgress,
@@ -56,13 +57,137 @@ function tokenClassName(token: TokenOut, isSelected: boolean): string {
   return `${base} cursor-pointer text-plum-ink border-b border-dashed border-plum/90 hover:bg-plum/30${selectedRing}`;
 }
 
+interface TranscriptLineRowProps {
+  line: LineOut;
+  glossLang: GlossLanguage;
+  llmLang: LlmLang;
+  showRomaji: boolean;
+  translationExpanded: boolean;
+  isExplainedRow: boolean;
+  llmConfigured: boolean;
+  llmUnconfigured: boolean;
+  selectedIndicesKey: string;
+  onSelectToken: (token: TokenOut, lineId: number) => void;
+  onToggleTranslation: (lineId: number) => void;
+  onRequestExplain: (line: LineOut, lang: LlmLang) => void;
+}
+
+const TranscriptLineRow = memo(function TranscriptLineRow({
+  line,
+  glossLang,
+  llmLang,
+  showRomaji,
+  translationExpanded,
+  isExplainedRow,
+  llmConfigured,
+  llmUnconfigured,
+  selectedIndicesKey,
+  onSelectToken,
+  onToggleTranslation,
+  onRequestExplain,
+}: TranscriptLineRowProps) {
+  const translation = pickLineTranslation(line, glossLang);
+  const showTrans = translation !== null && translationExpanded;
+  const selectedIndices = useMemo(() => {
+    if (!selectedIndicesKey) return new Set<number>();
+    return new Set(selectedIndicesKey.split(',').map((n) => Number(n)));
+  }, [selectedIndicesKey]);
+
+  return (
+    <div
+      className={`bg-paper border rounded-xl px-4 py-3 flex gap-3 items-baseline transition ${
+        isExplainedRow ? 'border-plum/90 bg-plum/25' : 'border-line'
+      }`}
+    >
+      <span className="text-xs font-mono text-faint shrink-0 w-12">
+        {formatTimestampMs(line.start_ms)}
+      </span>
+      <div className="flex-1 min-w-0 space-y-1">
+        <div className="text-lg leading-loose tracking-wide break-words">
+          {line.tokens.map((token, idx) => (
+            <span
+              key={`${line.id}-${idx}`}
+              className={tokenClassName(token, selectedIndices.has(idx))}
+              onClick={() => {
+                if (isTokenLookupable(token)) {
+                  onSelectToken(token, line.id);
+                }
+              }}
+            >
+              {token.furigana.map((seg, sIdx) =>
+                shouldShowFurigana(token, seg.ruby) ? (
+                  <ruby key={sIdx}>
+                    {seg.text}
+                    <rt className="text-[11px] text-muted font-normal">{seg.ruby}</rt>
+                  </ruby>
+                ) : (
+                  <span key={sIdx}>{seg.text}</span>
+                ),
+              )}
+            </span>
+          ))}
+        </div>
+        {showRomaji && (
+          <div className="text-xs text-muted font-mono">{getTranscriptLineRomaji(line)}</div>
+        )}
+        {translation && (
+          <div className="pt-0.5">
+            {showTrans ? (
+              <div className="flex items-start justify-between gap-2 text-xs text-torii-ink bg-field border border-line rounded-lg px-2.5 py-1.5">
+                <span className="leading-relaxed">
+                  <span className="uppercase text-[10px] font-semibold text-torii-ink mr-1.5">
+                    {translation.lang}
+                  </span>
+                  {translation.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onToggleTranslation(line.id)}
+                  className="text-[11px] text-faint hover:text-ink-2 shrink-0 cursor-pointer"
+                >
+                  Hide
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onToggleTranslation(line.id)}
+                className="text-[11px] text-faint hover:text-torii-ink cursor-pointer"
+              >
+                ▸ Translation ({translation.lang.toUpperCase()})
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      <button
+        type="button"
+        disabled={!llmConfigured}
+        onClick={() => onRequestExplain(line, llmLang)}
+        title={
+          llmUnconfigured
+            ? 'Set up a model on the server'
+            : 'Explain this line (translation, word breakdown & grammar notes)'
+        }
+        className={`shrink-0 px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+          isExplainedRow
+            ? 'bg-plum/50 border-plum text-plum-ink'
+            : 'bg-chip border-line-2 text-ink-2 hover:text-plum-ink hover:border-plum/80'
+        }`}
+      >
+        Explain
+      </button>
+    </div>
+  );
+});
+
 export function EpisodeDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const episodeId = Number(id);
   const queryClient = useQueryClient();
 
-  const initialSettings = loadWebSettings();
+  const initialSettings = useMemo(() => loadWebSettings(), []);
   const [showPrimer, setShowPrimer] = useState(() => shouldOpenPrepFromSearchParams(searchParams));
   const [showMissed, setShowMissed] = useState(() => searchParams.get('missed') === '1');
   const [search, setSearch] = useState('');
@@ -141,6 +266,11 @@ export function EpisodeDetailPage() {
   });
 
   const explainRequestSeqRef = useRef(0);
+  const explainCacheRef = useRef(explainCache);
+  explainCacheRef.current = explainCache;
+  const showAllTranslationsRef = useRef(showAllTranslations);
+  showAllTranslationsRef.current = showAllTranslations;
+
   const explainMutation = useMutation({
     mutationFn: async ({
       lineId,
@@ -150,35 +280,39 @@ export function EpisodeDetailPage() {
       lineId: number;
       lang: LlmLang;
       refresh: boolean;
-    }) => {
-      const seq = ++explainRequestSeqRef.current;
-      const data = await apiClient.explainLine(lineId, lang, refresh);
-      return { seq, data };
-    },
-    onSuccess: ({ seq, data }) => {
+      seq: number;
+    }) => apiClient.explainLine(lineId, lang, refresh),
+    onSuccess: (data, vars) => {
       setExplainCache((prev) => ({
         ...prev,
         [`${data.line_id}:${data.lang}`]: data,
       }));
-      if (seq === explainRequestSeqRef.current) {
+      if (shouldApplyRequestResult(vars.seq, explainRequestSeqRef.current)) {
         setExplainError(null);
       }
     },
-    onError: (err) => {
-      setExplainError(err instanceof Error ? err.message : 'Failed to explain line');
+    onError: (err, vars) => {
+      if (shouldApplyRequestResult(vars.seq, explainRequestSeqRef.current)) {
+        setExplainError(err instanceof Error ? err.message : 'Failed to explain line');
+      }
     },
   });
+  const explainMutate = explainMutation.mutate;
 
-  function requestExplainLine(line: LineOut, lang: LlmLang, refresh = false) {
-    setExplainedLine(line);
-    setInspectorTab('explain');
-    setExplainError(null);
-    const key = `${line.id}:${lang}`;
-    if (!refresh && explainCache[key]) {
-      return;
-    }
-    explainMutation.mutate({ lineId: line.id, lang, refresh });
-  }
+  const requestExplainLine = useCallback(
+    (line: LineOut, lang: LlmLang, refresh = false) => {
+      const seq = ++explainRequestSeqRef.current;
+      setExplainedLine(line);
+      setInspectorTab('explain');
+      setExplainError(null);
+      const key = `${line.id}:${lang}`;
+      if (!refresh && explainCacheRef.current[key]) {
+        return;
+      }
+      explainMutate({ lineId: line.id, lang, refresh, seq });
+    },
+    [explainMutate],
+  );
 
   function isLineTranslationExpanded(lineId: number): boolean {
     if (lineId in lineTranslationOverrides) {
@@ -187,10 +321,20 @@ export function EpisodeDetailPage() {
     return showAllTranslations;
   }
 
-  function toggleLineTranslation(lineId: number) {
-    const currentlyExpanded = isLineTranslationExpanded(lineId);
-    setLineTranslationOverrides((prev) => ({ ...prev, [lineId]: !currentlyExpanded }));
-  }
+  const toggleLineTranslation = useCallback((lineId: number) => {
+    setLineTranslationOverrides((prev) => {
+      const currentlyExpanded =
+        lineId in prev ? prev[lineId]! : showAllTranslationsRef.current;
+      return { ...prev, [lineId]: !currentlyExpanded };
+    });
+  }, []);
+
+  const handleSelectToken = useCallback((token: TokenOut, lineId: number) => {
+    setSelectedToken(token);
+    setSelectedLineId(lineId);
+    setInspectorTab('word');
+    setCardNotice(null);
+  }, []);
 
   const lookupQuery = useQuery({
     queryKey: [
@@ -253,6 +397,35 @@ export function EpisodeDetailPage() {
     },
   });
 
+  const lines = useMemo(() => linesQuery.data ?? [], [linesQuery.data]);
+  const filteredLines = useMemo(
+    () => filterTranscriptLines(lines, search, onlyUnknown),
+    [lines, search, onlyUnknown],
+  );
+  const selectedIndicesByLineId = useMemo(() => {
+    const map = new Map<number, string>();
+    if (selectedToken === null) {
+      return map;
+    }
+    for (const line of filteredLines) {
+      const matched: number[] = [];
+      for (let idx = 0; idx < line.tokens.length; idx++) {
+        const token = line.tokens[idx]!;
+        if (
+          (token.word_id !== null && token.word_id === selectedToken.word_id) ||
+          (token.lemma === selectedToken.lemma &&
+            token.lemma_reading === selectedToken.lemma_reading)
+        ) {
+          matched.push(idx);
+        }
+      }
+      if (matched.length > 0) {
+        map.set(line.id, matched.join(','));
+      }
+    }
+    return map;
+  }, [filteredLines, selectedToken]);
+
   if (!Number.isFinite(episodeId)) {
     return (
       <div className="text-sm text-rose-ink">
@@ -263,9 +436,6 @@ export function EpisodeDetailPage() {
       </div>
     );
   }
-
-  const lines = linesQuery.data ?? [];
-  const filteredLines = filterTranscriptLines(lines, search, onlyUnknown);
   const ep = episodeQuery.data;
   const understanding = understandingQuery.data;
   const segments = understanding ? computeBarSegments(understanding) : null;
@@ -584,112 +754,23 @@ export function EpisodeDetailPage() {
               No transcript lines match the current filter.
             </div>
           ) : (
-            filteredLines.map((line) => {
-              const translation = pickLineTranslation(line, glossLang);
-              const translationExpanded = translation !== null && isLineTranslationExpanded(line.id);
-              const isExplainedRow = explainedLine?.id === line.id && inspectorTab === 'explain';
-              return (
-                <div
-                  key={line.id}
-                  className={`bg-paper border rounded-xl px-4 py-3 flex gap-3 items-baseline transition ${
-                    isExplainedRow ? 'border-plum/90 bg-plum/25' : 'border-line'
-                  }`}
-                >
-                  <span className="text-xs font-mono text-faint shrink-0 w-12">
-                    {formatTimestampMs(line.start_ms)}
-                  </span>
-                  <div className="flex-1 min-w-0 space-y-1">
-                    <div className="text-lg leading-loose tracking-wide break-words">
-                      {line.tokens.map((token, idx) => {
-                        const isSelected =
-                          selectedToken !== null &&
-                          ((token.word_id !== null && token.word_id === selectedToken.word_id) ||
-                            (token.lemma === selectedToken.lemma &&
-                              token.lemma_reading === selectedToken.lemma_reading));
-                        return (
-                          <span
-                            key={`${line.id}-${idx}`}
-                            className={tokenClassName(token, isSelected)}
-                            onClick={() => {
-                              if (isTokenLookupable(token)) {
-                                setSelectedToken(token);
-                                setSelectedLineId(line.id);
-                                setInspectorTab('word');
-                                setCardNotice(null);
-                              }
-                            }}
-                          >
-                            {token.furigana.map((seg, sIdx) =>
-                              shouldShowFurigana(token, seg.ruby) ? (
-                                <ruby key={sIdx}>
-                                  {seg.text}
-                                  <rt className="text-[11px] text-muted font-normal">
-                                    {seg.ruby}
-                                  </rt>
-                                </ruby>
-                              ) : (
-                                <span key={sIdx}>{seg.text}</span>
-                              ),
-                            )}
-                          </span>
-                        );
-                      })}
-                    </div>
-                    {showRomaji && (
-                      <div className="text-xs text-muted font-mono">
-                        {getTranscriptLineRomaji(line)}
-                      </div>
-                    )}
-                    {translation && (
-                      <div className="pt-0.5">
-                        {translationExpanded ? (
-                          <div className="flex items-start justify-between gap-2 text-xs text-torii-ink bg-field border border-line rounded-lg px-2.5 py-1.5">
-                            <span className="leading-relaxed">
-                              <span className="uppercase text-[10px] font-semibold text-torii-ink mr-1.5">
-                                {translation.lang}
-                              </span>
-                              {translation.text}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => toggleLineTranslation(line.id)}
-                              className="text-[11px] text-faint hover:text-ink-2 shrink-0 cursor-pointer"
-                            >
-                              Hide
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => toggleLineTranslation(line.id)}
-                            className="text-[11px] text-faint hover:text-torii-ink cursor-pointer"
-                          >
-                            ▸ Translation ({translation.lang.toUpperCase()})
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={!llmConfigured}
-                    onClick={() => requestExplainLine(line, llmLang)}
-                    title={
-                      llmUnconfigured
-                        ? 'Set up a model on the server'
-                        : 'Explain this line (translation, word breakdown & grammar notes)'
-                    }
-                    className={`shrink-0 px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                      isExplainedRow
-                        ? 'bg-plum/50 border-plum text-plum-ink'
-                        : 'bg-chip border-line-2 text-ink-2 hover:text-plum-ink hover:border-plum/80'
-                    }`}
-                  >
-                    Explain
-                  </button>
-                </div>
-              );
-            })
+            filteredLines.map((line) => (
+              <TranscriptLineRow
+                key={line.id}
+                line={line}
+                glossLang={glossLang}
+                llmLang={llmLang}
+                showRomaji={showRomaji}
+                translationExpanded={isLineTranslationExpanded(line.id)}
+                isExplainedRow={explainedLine?.id === line.id && inspectorTab === 'explain'}
+                llmConfigured={llmConfigured}
+                llmUnconfigured={llmUnconfigured}
+                selectedIndicesKey={selectedIndicesByLineId.get(line.id) ?? ''}
+                onSelectToken={handleSelectToken}
+                onToggleTranslation={toggleLineTranslation}
+                onRequestExplain={requestExplainLine}
+              />
+            ))
           )}
         </div>
 
