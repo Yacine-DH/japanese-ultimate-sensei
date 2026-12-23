@@ -558,14 +558,7 @@ export default defineBackground(() => {
         pushCardToAnki,
         flushAnkiQueueNow,
         testAnkiConnect,
-        importDeckFromAnkiConnect: (params) =>
-          importDeckFromAnkiConnect({
-            ...params,
-            sendChunk: (payload) =>
-              params.sendChunk(payload) as ReturnType<
-                Parameters<typeof importDeckFromAnkiConnect>[0]['sendChunk']
-              >,
-          }),
+        importDeckFromAnkiConnect,
         captureVisibleTab: (windowId) =>
           browser.tabs.captureVisibleTab(windowId, { format: 'png' }),
         getTabInfo: (tabId) => browser.tabs.get(tabId).catch(() => null),

@@ -216,7 +216,8 @@ export async function executeMultipartUpload<T>(
   delete headers['Content-Type'];
 
   try {
-    const response = await fetchImpl(`${baseUrl}${path}`, {
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const response = await fetchImpl(`${baseUrl}${normalizedPath}`, {
       method: 'POST',
       headers,
       body: buildForm(),

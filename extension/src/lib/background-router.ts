@@ -1,6 +1,5 @@
 import type {
   AnkiFlushQueueResponse,
-  AnkiImportDeckResponse,
   AnkiModel,
   AnkiNotePayload,
   AnkiPushCardResponse,
@@ -30,6 +29,7 @@ import type {
   WordOut,
   WordStatus,
 } from '../api/client';
+import type { importDeckFromAnkiConnect as importDeckFromAnkiConnectFn } from './anki-connect';
 import {
   isAnkiFlushQueueMessage,
   isAnkiImportDeckMessage,
@@ -135,14 +135,7 @@ export interface BackgroundRouterDeps {
   }): Promise<Omit<AnkiPushCardResponse, 'queueLength'>>;
   flushAnkiQueueNow(): Promise<AnkiFlushQueueResponse>;
   testAnkiConnect(url: string): Promise<Omit<AnkiTestResponse, 'queueLength'>>;
-  importDeckFromAnkiConnect(params: {
-    ankiUrl: string;
-    deck: string;
-    fieldName?: string;
-    matureDays: number;
-    dryRun: boolean;
-    sendChunk: (payload: unknown) => Promise<ApiCallResponse<ImportReport>>;
-  }): Promise<AnkiImportDeckResponse>;
+  importDeckFromAnkiConnect: typeof importDeckFromAnkiConnectFn;
   captureVisibleTab(windowId?: number): Promise<string>;
   getTabInfo(tabId: number): Promise<{ title?: string; status?: string } | null>;
   resolveTabState(tabId: number | null, pageUrl: string): Promise<TabEpisodeState>;
